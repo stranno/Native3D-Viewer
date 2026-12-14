@@ -1,8 +1,18 @@
-# Native3D Viewer — Phase 2 (v0.1 experimental)
+# Native3D Viewer — Phase 2 (v0.3 experimental)
 
 Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
 
 **Status: source prototype, not compiled or executed by the authoring environment.** No binary, performance result or confirmed format compatibility is claimed. Rust/Cargo and dependency downloads were unavailable here. CI and local builds are provided for validation. The included test cases have not run. No Cargo.lock was generated; commit it after the first successful build to lock transitive dependencies.
+
+
+## New in v0.3
+
+- Internal PNG capture from the current orbit, pan, zoom and projection, with the current shading, textures and mesh visibility. Capture does not reset the camera. The benchmark still resets its own view as before.
+- Fixed 16:9 presets: 1280×720, 1920×1080, 3840×2160 and 7680×4320. When the live viewport has a different aspect ratio, it is fitted inside the output without stretching or cropping. Any unused margins have the selected background (or transparency).
+- A **Transparent background** checkbox, enabled by default, affects only exported PNGs. The viewport background remains unchanged. The capture render clears to transparent black and converts blended RGB to straight alpha for PNG. Existing approximate mesh transparency sorting remains unchanged.
+- One click saves directly beside `native3d-viewer.exe`, with no dialog. Example: `capture-car-4k-001.png`, `capture-car-4k-002.png`. Existing files are never overwritten, even if another instance is running. Write errors are shown in the viewer; there is no fallback to another folder.
+- The portable `settings.toml` from v0.2 is still used. Older configuration files load without losing preferences; `transparent_capture = true` is the default for the new field. Window dimensions are no longer overwritten with a dummy egui context on shutdown.
+- Captures are rendered at their own resolution, independently of the preview resolution scale. PNG encoding and GPU readback are synchronous, so the UI may briefly pause (especially at 8K). At 8K each RGBA/depth/readback allocation is about 127 MiB; available GPU/system memory and device limits determine whether it works. No GPU capture tests have run in the authoring environment.
 
 ## Windows x64 build
 
@@ -43,8 +53,8 @@ FPS is **application render-update cadence**, including event scheduling and pos
 
 - Assimp importer runs on a separate thread. A successful import is uploaded once to device-local buffers; source CPU mesh data is released afterwards.
 - Indexed triangle drawing and texture caching. CPU-generated mipmaps. Textures larger than device max or 8192 are downsampled proportionally. Nearest and linear sampler choices.
-- Offscreen RGBA and depth target, composited via egui's native wgpu texture path. There is no GPU-to-CPU readback or per-frame mesh reupload. When static, 3D scene is not redrawn unless state or viewport changes. GUI may still repaint independently.
-- Diffuse/base-color, per-vertex color and external/embedded textures. Alpha mask and approximate alpha blend; transparent meshes sorted by bounds center (not per triangle). Alpha cutoff inferred for legacy textures, glTF mode read when available. No complete PBR, normal/specular maps, HDRI, MSAA, separate opacity maps, UV transforms, sampler wrap modes, animation, CAD/BIM or export yet. Mipmap filtering may alter thin alpha masks. Some unusual texture formats or paths may fail. Geometry can be rendered two-sided; back-face culling is not enabled. Assimp pretransform can merge meshes and duplicates instances. This is a static preview, not a fidelity-certified renderer.
+- Offscreen RGBA and depth target, composited via egui's native wgpu texture path. There is no GPU-to-CPU readback during ordinary viewing (only for PNG capture), nor per-frame mesh reupload. When static, 3D scene is not redrawn unless state or viewport changes. GUI may still repaint independently.
+- Diffuse/base-color, per-vertex color and external/embedded textures. Alpha mask and approximate alpha blend; transparent meshes sorted by bounds center (not per triangle). Alpha cutoff inferred for legacy textures, glTF mode read when available. No complete PBR, normal/specular maps, HDRI, MSAA, separate opacity maps, UV transforms, sampler wrap modes, animation, CAD/BIM or 3D model export yet. Mipmap filtering may alter thin alpha masks. Some unusual texture formats or paths may fail. Geometry can be rendered two-sided; back-face culling is not enabled. Assimp pretransform can merge meshes and duplicates instances. This is a static preview, not a fidelity-certified renderer.
 - OBJ, STL, GLTF/GLB, FBX and 3DS are target formats. Additional extensions offered in the dialog rely on Assimp and have not been tested. Point clouds and lines are not supported.
 - Model fixtures in `examples/` are generated synthetic files: external PNG + OBJ/MTL, GLB embedded texture, binary STL and simple 3DS. Rust unit tests verify import and basic geometry and texture availability, not actual GPU pixels. No FBX sample is included.
 
