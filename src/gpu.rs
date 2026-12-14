@@ -262,7 +262,7 @@ impl Gpu {
             height: size[1],
             depth_or_array_layers: 1,
         };
-        let create = |format, usage| {
+        let create = |format, usage, view_formats: &[w::TextureFormat]| {
             d.create_texture(&w::TextureDescriptor {
                 label: Some("viewport"),
                 size: extent,
@@ -271,18 +271,30 @@ impl Gpu {
                 dimension: w::TextureDimension::D2,
                 format,
                 usage,
-                view_formats: &[],
+                view_formats,
             })
         };
-        let color = create(COLOR, w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING);
+        // The scene shader already writes sRGB-encoded RGB into an Unorm target.
+        // egui 0.31 samples a linear value and re-encodes it for presentation.
+        // An sRGB sampling view decodes the existing bytes without a copy or pass.
+        let color = create(
+            COLOR,
+            w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+            &[w::TextureFormat::Rgba8UnormSrgb],
+        );
         let cv = color.create_view(&Default::default());
-        let depth = create(DEPTH, w::TextureUsages::RENDER_ATTACHMENT);
+        let display_view = color.create_view(&w::TextureViewDescriptor {
+            label: Some("viewport sRGB sampling view"),
+            format: Some(w::TextureFormat::Rgba8UnormSrgb),
+            ..Default::default()
+        });
+        let depth = create(DEPTH, w::TextureUsages::RENDER_ATTACHMENT, &[]);
         let dv = depth.create_view(&Default::default());
         let mut r = self.rs.renderer.write();
         if let Some(id) = self.id {
-            r.update_egui_texture_from_wgpu_texture(d, &cv, w::FilterMode::Linear, id);
+            r.update_egui_texture_from_wgpu_texture(d, &display_view, w::FilterMode::Linear, id);
         } else {
-            self.id = Some(r.register_native_texture(d, &cv, w::FilterMode::Linear));
+            self.id = Some(r.register_native_texture(d, &display_view, w::FilterMode::Linear));
         }
         self.target = Some(Target {
             _color: color,

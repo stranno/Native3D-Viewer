@@ -1,9 +1,14 @@
-# Native3D Viewer — Phase 2 (v0.3 experimental)
+# Native3D Viewer — Phase 2 (v0.3.1 experimental)
 
 Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
 
 **Status: source prototype, not compiled or executed by the authoring environment.** No binary, performance result or confirmed format compatibility is claimed. Rust/Cargo and dependency downloads were unavailable here. CI and local builds are provided for validation. The included test cases have not run. No Cargo.lock was generated; commit it after the first successful build to lock transitive dependencies.
 
+
+## New in v0.3.1
+
+- Fix washed-out viewport colors caused by interpreting already sRGB-encoded scene pixels as linear values in egui 0.31.1. The viewport uses an `Rgba8Unorm` render attachment and an `Rgba8UnormSrgb` sampling view of the same texture. Both initial registration and resizing use the sRGB view. No additional framebuffer, render pass, dependency or CPU readback is introduced.
+- PNG capture, scene lighting, camera, settings, and benchmark code are unchanged. The viewport and PNG should now have matching color response, with possible minor differences due to resolution, filtering, dithering and background compositing. Runtime GPU validation of this fix is pending.
 
 ## New in v0.3
 
