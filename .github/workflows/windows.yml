@@ -1,0 +1,34 @@
+name: Windows native viewer
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and test
+        shell: pwsh
+        run: |
+          cargo test --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/native3d-viewer.exe dist/
+          Get-ChildItem target/release -Filter *.dll | Copy-Item -Destination dist/
+          Copy-Item README.md dist/
+          Copy-Item examples dist/ -Recurse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Native3D-Windows-x64
+          path: dist/
