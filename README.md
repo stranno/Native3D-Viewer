@@ -1,0 +1,57 @@
+# Native3D Viewer — Phase 2 (v0.1 experimental)
+
+Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
+
+**Status: source prototype, not compiled or executed by the authoring environment.** No binary, performance result or confirmed format compatibility is claimed. Rust/Cargo and dependency downloads were unavailable here. CI and local builds are provided for validation. The included test cases have not run. No Cargo.lock was generated; commit it after the first successful build to lock transitive dependencies.
+
+## Windows x64 build
+
+Install Rust stable (MSVC toolchain), Visual Studio 2022 Build Tools with Desktop development with C++ / Windows SDK, CMake on PATH, Git, and an up-to-date GPU driver. Use a developer command prompt if necessary. Internet is required for the initial build, not for running the viewer. Run `build-windows.cmd`, or:
+
+```powershell
+cargo test --release
+cargo build --release
+.\target\release\native3d-viewer.exe
+```
+
+If a model or shader causes a startup problem, launch a debug build (`cargo run`) from a console to read diagnostics. For the first build it is advisable to run `cargo check` as well. If Assimp is built dynamically despite the static option, retain any accompanying DLLs; the workflow copies DLLs from the output directory.
+
+### GitHub Actions
+
+Extract this archive into the root of a new repository (including the hidden `.github` directory). Push to `main` or `master` or trigger **Windows native viewer** manually under Actions. The job runs tests, builds the release, and uploads an artifact named `Native3D-Windows-x64`. The CI job has not been run here. On a successful first run, download the artifact and retain the generated `Cargo.lock` locally / in your repository after building.
+
+## Controls
+
+- Open or drop a model onto the window; pass a path as the first command-line argument for shell associations (registration is not provided yet).
+- Left mouse: orbit; middle/right mouse: pan; wheel: zoom; Home/double-click: fit.
+- Left/right arrow or toolbar buttons: previous/next model in the folder; Reload reimports model.
+- Lit, Unlit, Solid, Normals and UV checker modes; Nearest for pixel art; Ortho for orthographic camera.
+- Mesh visibility checkboxes, triangle/vertex counts, raw bounding dimensions (source units, not necessarily mm), missing texture warnings, background and alpha cutoff multiplier.
+- Geometry is normalized only for display. Assimp pre-transforms geometry, so original node hierarchy, instances and animation are not preserved. Counts are post-import triangle/vertex counts, not necessarily original authored counts.
+
+## Benchmark
+
+1. Open the viewer and choose **20k**, **200k** or **1M** in Benchmark. Wait until the mesh has loaded. The synthetic torus has exactly the displayed number of indexed triangles. You can also use any imported model.
+2. Select Lit mode, disable Nearest, set resolution scale 100%, keep the same window and display scaling on both PCs. Click **Run**. The camera resets and rotates continuously for 2 seconds of warm-up and 10 seconds of timed sampling. Do not resize or interact with the window.
+3. Click Save CSV. The file contains adapter/backend, model counts, viewport size, import and CPU upload times, geometry/texture byte estimate, frame intervals and CPU submission times.
+4. Repeat with the same model at 50% scale. Resolution sensitivity helps distinguish pixel/fragment cost from geometry or CPU cost, but does not conclusively identify bottlenecks. Compare the 5500U/Vega 8 and 8845HS using identical settings.
+5. For idle test turn off Auto rotate, stop touching the window and observe the 3D submissions counter. It should remain unchanged when viewport and camera are unchanged. Windows Task Manager can provide process CPU, memory and GPU utilization. No idle CPU or memory claim is made here.
+
+FPS is **application render-update cadence**, including event scheduling and possible compositor throttling. AutoNoVsync is requested, but actual presentation may still be limited by driver/compositor. CPU submission time measures command creation/submission, **not GPU execution time**. No GPU timestamp queries or full VRAM accounting are implemented. Asset bytes exclude framebuffer, uniforms, driver overhead and UI. Upload CPU time includes texture mip generation and command submission, not completion of GPU work. No comparison to Online3DViewer can be claimed until identical models, resolutions, shading and presentation settings are tested on actual hardware. The synthetic torus has a single draw mesh and is not representative of a scene with thousands of materials.
+
+## Technical design
+
+- Assimp importer runs on a separate thread. A successful import is uploaded once to device-local buffers; source CPU mesh data is released afterwards.
+- Indexed triangle drawing and texture caching. CPU-generated mipmaps. Textures larger than device max or 8192 are downsampled proportionally. Nearest and linear sampler choices.
+- Offscreen RGBA and depth target, composited via egui's native wgpu texture path. There is no GPU-to-CPU readback or per-frame mesh reupload. When static, 3D scene is not redrawn unless state or viewport changes. GUI may still repaint independently.
+- Diffuse/base-color, per-vertex color and external/embedded textures. Alpha mask and approximate alpha blend; transparent meshes sorted by bounds center (not per triangle). Alpha cutoff inferred for legacy textures, glTF mode read when available. No complete PBR, normal/specular maps, HDRI, MSAA, separate opacity maps, UV transforms, sampler wrap modes, animation, CAD/BIM or export yet. Mipmap filtering may alter thin alpha masks. Some unusual texture formats or paths may fail. Geometry can be rendered two-sided; back-face culling is not enabled. Assimp pretransform can merge meshes and duplicates instances. This is a static preview, not a fidelity-certified renderer.
+- OBJ, STL, GLTF/GLB, FBX and 3DS are target formats. Additional extensions offered in the dialog rely on Assimp and have not been tested. Point clouds and lines are not supported.
+- Model fixtures in `examples/` are generated synthetic files: external PNG + OBJ/MTL, GLB embedded texture, binary STL and simple 3DS. Rust unit tests verify import and basic geometry and texture availability, not actual GPU pixels. No FBX sample is included.
+
+## References / upstreams
+
+- Online3DViewer: https://github.com/kovacsv/Online3DViewer (inspiration; no source files copied)
+- eframe/egui/wgpu: https://github.com/emilk/egui and https://github.com/gfx-rs/wgpu
+- asset-importer/Assimp: https://github.com/Latias94/asset-importer and https://github.com/assimp/assimp
+
+Review dependency license notices before distributing compiled releases. This experiment is provided as source for testing.

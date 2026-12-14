@@ -1,0 +1,94 @@
+use crate::model::{Model,Vertex};
+use eframe::{egui, egui_wgpu, wgpu as w};
+use w::util::DeviceExt;
+use glam::{Mat4, Vec3};
+use bytemuck::{Pod,Zeroable};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const COLOR:w::TextureFormat=w::TextureFormat::Rgba8Unorm;
+const DEPTH:w::TextureFormat=w::TextureFormat::Depth32Float;
+#[repr(C)] #[derive(Clone,Copy,Pod,Zeroable)]
+struct CameraUniform { vp:[[f32;4];4], eye:[f32;4], options:[f32;4] }
+#[repr(C)] #[derive(Clone,Copy,Pod,Zeroable)]
+struct MaterialUniform { color:[f32;4], params:[f32;4] }
+#[derive(Clone,Copy)]
+pub struct Camera { pub yaw:f32,pub pitch:f32,pub distance:f32,pub target:Vec3,pub ortho:bool }
+impl Default for Camera {fn default()->Self {Self{yaw:0.65,pitch:0.4,distance:3.3,target:Vec3::ZERO,ortho:false}}}
+impl Camera {
+    pub fn eye(&self)->Vec3 {self.target+self.distance*Vec3::new(self.yaw.sin()*self.pitch.cos(),self.pitch.sin(),self.yaw.cos()*self.pitch.cos())}
+    pub fn pan(&mut self,dx:f32,dy:f32,viewport_height:f32){let f=(self.eye()-self.target).normalize();let right=Vec3::Y.cross(f).normalize();let up=f.cross(right);let s=self.distance*0.83/viewport_height.max(1.);self.target+=(-right*dx+up*dy)*s;}
+    fn uniform(&self,aspect:f32,mode:u32,cutoff:f32)->CameraUniform {let eye=self.eye();let view=Mat4::look_at_rh(eye,self.target,Vec3::Y);let half=self.distance*(22.5_f32.to_radians()).tan();let proj=if self.ortho {Mat4::orthographic_rh(-half*aspect,half*aspect,-half,half,0.001,1000.)}else{Mat4::perspective_rh(45_f32.to_radians(),aspect,0.001,1000.)}; CameraUniform{vp:(proj*view).to_cols_array_2d(),eye:eye.extend(1.).to_array(),options:[mode as f32,cutoff,0.,0.]}}
+}
+struct GpuMesh { v:w::Buffer,i:w::Buffer,count:u32,material:usize,center:Vec3 }
+struct GpuMaterial { bind:[w::BindGroup;2],alpha:u32 }
+struct Target { _color:w::Texture, color:w::TextureView, _depth:w::Texture, depth:w::TextureView, size:[u32;2] }
+pub struct Gpu { pub rs:egui_wgpu::RenderState, target:Option<Target>, pub id:Option<egui::TextureId>, camera:w::Buffer,camera_bind:w::BindGroup, layout:w::BindGroupLayout, opaque:w::RenderPipeline, blend:w::RenderPipeline, samplers:[w::Sampler;2], meshes:Vec<GpuMesh>,materials:Vec<GpuMaterial>,pub bytes:u64 }
+fn pipeline(device:&w::Device,layout:&w::PipelineLayout,shader:&w::ShaderModule,blend:bool)->w::RenderPipeline {
+    let attrs=w::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4];
+    device.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some("model pipeline"),layout:Some(layout),vertex:w::VertexState{module:shader,entry_point:Some("vs_main"),compilation_options:Default::default(),buffers:&[w::VertexBufferLayout{array_stride:std::mem::size_of::<Vertex>() as u64,step_mode:w::VertexStepMode::Vertex,attributes:&attrs}]},fragment:Some(w::FragmentState{module:shader,entry_point:Some("fs_main"),compilation_options:Default::default(),targets:&[Some(w::ColorTargetState{format:COLOR,blend:if blend{Some(w::BlendState::ALPHA_BLENDING)}else{None},write_mask:w::ColorWrites::ALL})]}),primitive:w::PrimitiveState{cull_mode:None,..Default::default()},depth_stencil:Some(w::DepthStencilState{format:DEPTH,depth_write_enabled:!blend,depth_compare:w::CompareFunction::LessEqual,stencil:Default::default(),bias:Default::default()}),multisample:Default::default(),multiview:None,cache:None})
+}
+fn uniform_binding(binding:u32,visibility:w::ShaderStages)->w::BindGroupLayoutEntry {w::BindGroupLayoutEntry{binding,visibility,ty:w::BindingType::Buffer{ty:w::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None},count:None}}
+fn make_sampler(d:&w::Device,filter:w::FilterMode)->w::Sampler { d.create_sampler(&w::SamplerDescriptor{address_mode_u:w::AddressMode::Repeat,address_mode_v:w::AddressMode::Repeat,mag_filter:filter,min_filter:filter,mipmap_filter:filter,..Default::default()}) }
+impl Gpu {
+    pub fn new(rs:egui_wgpu::RenderState)->Self {
+        let d=&rs.device;
+        let cl=d.create_bind_group_layout(&w::BindGroupLayoutDescriptor{label:Some("camera layout"),entries:&[uniform_binding(0,w::ShaderStages::VERTEX_FRAGMENT)]});
+        let layout=d.create_bind_group_layout(&w::BindGroupLayoutDescriptor{label:Some("material layout"),entries:&[w::BindGroupLayoutEntry{binding:0,visibility:w::ShaderStages::FRAGMENT,ty:w::BindingType::Texture{sample_type:w::TextureSampleType::Float{filterable:true},view_dimension:w::TextureViewDimension::D2,multisampled:false},count:None},w::BindGroupLayoutEntry{binding:1,visibility:w::ShaderStages::FRAGMENT,ty:w::BindingType::Sampler(w::SamplerBindingType::Filtering),count:None},uniform_binding(2,w::ShaderStages::FRAGMENT)]});
+        let camera=d.create_buffer(&w::BufferDescriptor{label:Some("camera"),size:std::mem::size_of::<CameraUniform>() as u64,usage:w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,mapped_at_creation:false});
+        let camera_bind=d.create_bind_group(&w::BindGroupDescriptor{label:None,layout:&cl,entries:&[w::BindGroupEntry{binding:0,resource:camera.as_entire_binding()}]});
+        let pl=d.create_pipeline_layout(&w::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[&cl,&layout],push_constant_ranges:&[]});
+        let shader=d.create_shader_module(w::ShaderModuleDescriptor{label:Some("viewer WGSL"),source:w::ShaderSource::Wgsl(include_str!("viewer.wgsl").into())});
+        let opaque=pipeline(d,&pl,&shader,false);let blend=pipeline(d,&pl,&shader,true);
+        let samplers=[make_sampler(d,w::FilterMode::Linear),make_sampler(d,w::FilterMode::Nearest)];
+        Self{rs,target:None,id:None,camera,camera_bind,layout,opaque,blend,samplers,meshes:vec![],materials:vec![],bytes:0}
+    }
+    pub fn resize(&mut self,requested:[u32;2])->bool {
+        let max=self.rs.device.limits().max_texture_dimension_2d;let size=requested.map(|v|v.clamp(1,max));
+        if self.target.as_ref().is_some_and(|t|t.size==size){return false}
+        let d=&self.rs.device;let extent=w::Extent3d{width:size[0],height:size[1],depth_or_array_layers:1};
+        let create=|format,usage|d.create_texture(&w::TextureDescriptor{label:Some("viewport"),size:extent,mip_level_count:1,sample_count:1,dimension:w::TextureDimension::D2,format,usage,view_formats:&[]});
+        let color=create(COLOR,w::TextureUsages::RENDER_ATTACHMENT|w::TextureUsages::TEXTURE_BINDING);let cv=color.create_view(&Default::default());let depth=create(DEPTH,w::TextureUsages::RENDER_ATTACHMENT);let dv=depth.create_view(&Default::default());
+        let mut r=self.rs.renderer.write();
+        if let Some(id)=self.id {r.update_egui_texture_from_wgpu_texture(d,&cv,w::FilterMode::Linear,id);}else{self.id=Some(r.register_native_texture(d,&cv,w::FilterMode::Linear));}
+        self.target=Some(Target{_color:color,color:cv,_depth:depth,depth:dv,size});true
+    }
+    pub fn size(&self)->[u32;2]{self.target.as_ref().map(|t|t.size).unwrap_or([0,0])}
+    pub fn upload(&mut self,model:&Model)->anyhow::Result<()> {
+        let d=&self.rs.device;let q=&self.rs.queue;let limits=d.limits();
+        for m in &model.meshes { if (m.vertices.len() as u64)*std::mem::size_of::<Vertex>() as u64>limits.max_buffer_size || m.indices.len() as u64*4>limits.max_buffer_size || m.indices.len()>u32::MAX as usize {anyhow::bail!("Mesh exceeds GPU buffer limit")}}
+        let mut bytes=0u64;let mut materials=Vec::new();let mut textures:HashMap<usize,w::TextureView>=HashMap::new();
+        for mat in &model.materials {
+            let key=mat.texture.as_ref().map(|x|Arc::as_ptr(x) as usize).unwrap_or(0);
+            let view=textures.entry(key).or_insert_with(||{
+                let white=image::RgbaImage::from_pixel(1,1,image::Rgba([255;4]));let original=mat.texture.as_deref().unwrap_or(&white);
+                let max=limits.max_texture_dimension_2d.min(8192);let (ow,oh)=original.dimensions();let factor=(max as f32/ow.max(oh).max(1) as f32).min(1.);
+                let base=if factor<1. {image::imageops::resize(original,(ow as f32*factor).max(1.) as u32,(oh as f32*factor).max(1.) as u32,image::imageops::FilterType::Triangle)}else{original.clone()};
+                let (width,height)=base.dimensions();let levels=width.max(height).ilog2()+1;
+                let tex=d.create_texture(&w::TextureDescriptor{label:Some("diffuse texture"),size:w::Extent3d{width,height,depth_or_array_layers:1},mip_level_count:levels,sample_count:1,dimension:w::TextureDimension::D2,format:w::TextureFormat::Rgba8UnormSrgb,usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::COPY_DST,view_formats:&[]});
+                let mut im=base;for level in 0..levels {let (width,height)=im.dimensions();bytes+=width as u64*height as u64*4;q.write_texture(w::TexelCopyTextureInfo{texture:&tex,mip_level:level,origin:w::Origin3d::ZERO,aspect:w::TextureAspect::All},im.as_raw(),w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(width*4),rows_per_image:Some(height)},w::Extent3d{width,height,depth_or_array_layers:1});if level+1<levels {im=image::imageops::resize(&im,(width/2).max(1),(height/2).max(1),image::imageops::FilterType::Triangle);}}
+                tex.create_view(&Default::default())
+            });
+            let u=MaterialUniform{color:mat.color,params:[mat.alpha as f32,mat.cutoff,0.,0.]};let uniform=d.create_buffer_init(&w::util::BufferInitDescriptor{label:None,contents:bytemuck::bytes_of(&u),usage:w::BufferUsages::UNIFORM});
+            let bind=std::array::from_fn(|i|d.create_bind_group(&w::BindGroupDescriptor{label:None,layout:&self.layout,entries:&[w::BindGroupEntry{binding:0,resource:w::BindingResource::TextureView(view)},w::BindGroupEntry{binding:1,resource:w::BindingResource::Sampler(&self.samplers[i])},w::BindGroupEntry{binding:2,resource:uniform.as_entire_binding()}]}));
+            materials.push(GpuMaterial{bind,alpha:mat.alpha});
+        }
+        let mut meshes=Vec::new();for m in &model.meshes {
+            let v=d.create_buffer_init(&w::util::BufferInitDescriptor{label:Some(&m.name),contents:bytemuck::cast_slice(&m.vertices),usage:w::BufferUsages::VERTEX});let i=d.create_buffer_init(&w::util::BufferInitDescriptor{label:None,contents:bytemuck::cast_slice(&m.indices),usage:w::BufferUsages::INDEX});bytes+=v.size()+i.size();
+            let (mut lo,mut hi)=(Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY));for vert in &m.vertices{let p=Vec3::from(vert.p);lo=lo.min(p);hi=hi.max(p);}
+            meshes.push(GpuMesh{v,i,count:m.indices.len() as u32,material:m.material,center:(lo+hi)*0.5});
+        }
+        self.meshes=meshes;self.materials=materials;self.bytes=bytes;Ok(())
+    }
+    pub fn render(&self,cam:&Camera,mode:u32,cutoff:f32,nearest:bool,visible:&[bool],bg:f64){
+        let Some(t)=&self.target else{return};let d=&self.rs.device;let q=&self.rs.queue;
+        let u=cam.uniform(t.size[0] as f32/t.size[1] as f32,mode,cutoff);q.write_buffer(&self.camera,0,bytemuck::bytes_of(&u));
+        let mut enc=d.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("model frame")});
+        {let mut p=enc.begin_render_pass(&w::RenderPassDescriptor{label:Some("model pass"),color_attachments:&[Some(w::RenderPassColorAttachment{view:&t.color,resolve_target:None,ops:w::Operations{load:w::LoadOp::Clear(w::Color{r:bg,g:bg,b:bg,a:1.}),store:w::StoreOp::Store}})],depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&t.depth,depth_ops:Some(w::Operations{load:w::LoadOp::Clear(1.),store:w::StoreOp::Discard}),stencil_ops:None}),timestamp_writes:None,occlusion_query_set:None});
+        p.set_bind_group(0,&self.camera_bind,&[]);p.set_pipeline(&self.opaque);
+        let mut transparent=Vec::new();let eye=cam.eye();
+        for (i,m) in self.meshes.iter().enumerate(){if !visible.get(i).copied().unwrap_or(true){continue}let mat=&self.materials[m.material];if mat.alpha==2{transparent.push((i, (m.center-eye).length_squared()));continue}p.set_bind_group(1,&mat.bind[nearest as usize],&[]);p.set_vertex_buffer(0,m.v.slice(..));p.set_index_buffer(m.i.slice(..),w::IndexFormat::Uint32);p.draw_indexed(0..m.count,0,0..1);}
+        transparent.sort_by(|a,b|b.1.total_cmp(&a.1));p.set_pipeline(&self.blend);for (i,_) in transparent{let m=&self.meshes[i];let mat=&self.materials[m.material];p.set_bind_group(1,&mat.bind[nearest as usize],&[]);p.set_vertex_buffer(0,m.v.slice(..));p.set_index_buffer(m.i.slice(..),w::IndexFormat::Uint32);p.draw_indexed(0..m.count,0,0..1);}
+        }q.submit(Some(enc.finish()));
+    }
+}

@@ -1,0 +1,27 @@
+struct Camera { view_proj: mat4x4<f32>, eye: vec4<f32>, options: vec4<f32>, }
+struct Material { color: vec4<f32>, params: vec4<f32>, }
+@group(0) @binding(0) var<uniform> camera: Camera;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var tex_sampler: sampler;
+@group(1) @binding(2) var<uniform> material: Material;
+struct In { @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) color: vec4<f32>, }
+struct Out { @builtin(position) clip: vec4<f32>, @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) color: vec4<f32>, }
+@vertex fn vs_main(v: In)->Out { var o:Out; o.clip=camera.view_proj*vec4(v.p,1.0); o.p=v.p; o.n=v.n; o.uv=v.uv; o.color=v.color; return o; }
+fn srgb(c:vec3<f32>)->vec3<f32> { let x=max(c,vec3(0.0)); return select(12.92*x,1.055*pow(x,vec3(1.0/2.4))-0.055,x>vec3(0.0031308)); }
+@fragment fn fs_main(v:Out,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {
+    let sampled=textureSample(tex,tex_sampler,v.uv);
+    let base=sampled*material.color*v.color;
+    let mode=u32(camera.options.x); let alpha_mode=u32(material.params.x);
+    var a=1.0;
+    if alpha_mode==1u && base.a<camera.options.y*material.params.y {discard;}
+    if alpha_mode==2u {a=base.a; if a<0.003 {discard;}}
+    let n=normalize(v.n+vec3(0.0000001)); let normal=select(-n,n,front);
+    let l=normalize(camera.eye.xyz-v.p+vec3(0.5,0.9,0.1));
+    let diffuse=0.34+0.66*max(dot(normal,l),0.0);
+    var rgb=base.rgb*diffuse;
+    if mode==1u {rgb=base.rgb;} // unlit
+    if mode==2u {rgb=vec3(0.63,0.67,0.73)*diffuse;}
+    if mode==3u {return vec4(normal*0.5+0.5,a);}
+    if mode==4u {let c=(i32(floor(v.uv.x*10.0))+i32(floor(v.uv.y*10.0))) & 1; rgb=vec3(select(0.12,0.8,c==0))*diffuse;}
+    return vec4(clamp(srgb(rgb),vec3(0.0),vec3(1.0)),a);
+}

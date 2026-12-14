@@ -1,0 +1,112 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod gpu;
+mod model;
+use eframe::egui;
+use gpu::{Camera,Gpu};
+use std::{path::PathBuf,sync::mpsc::{self,Receiver},time::Instant};
+
+struct Loaded { model:model::Model, ms:f64 }
+struct Bench { start:Instant,last:Instant, samples:Vec<(f64,f64)>, elapsed:f64 }
+struct Report { summary:String,csv:String }
+struct Viewer {
+    gpu:Gpu,cam:Camera, mode:u32,nearest:bool,cutoff:f32,bg:f64,dirty:bool,spin:bool,
+    visible:Vec<bool>, names:Vec<(String,usize)>,title:String,dimensions:[f32;3],triangles:usize,vertices:usize,
+    warnings:Vec<String>, error:Option<String>,loading:Option<Receiver<Result<Loaded,String>>>,
+    import_ms:f64,upload_ms:f64,frame_ms:f64,cpu_ms:f64,last_frame:Instant, renders:u64,
+    current:Option<PathBuf>, bench:Option<Bench>,report:Option<Report>,render_scale:f32,adapter:String,
+}
+const EXTENSIONS:&[&str]=&["obj","stl","gltf","glb","fbx","3ds","dae","ply","off","3mf","x","lwo","md2","md3","md5mesh","smd","ase","ac","blend","bvh","ms3d"];
+impl Viewer {
+    fn new(cc:&eframe::CreationContext<'_>,initial:Option<PathBuf>)->Self {
+        let rs=cc.wgpu_render_state.as_ref().expect("wgpu renderer required").clone();
+        let info=rs.adapter.get_info();let adapter=format!("{} / {:?} / {:?}",info.name,info.backend,info.device_type);
+        let mut v=Self{gpu:Gpu::new(rs),cam:Camera::default(),mode:0,nearest:false,cutoff:1.,bg:0.115,dirty:true,spin:false,visible:vec![],names:vec![],title:String::new(),dimensions:[0.;3],triangles:0,vertices:0,warnings:vec![],error:None,loading:None,import_ms:0.,upload_ms:0.,frame_ms:0.,cpu_ms:0.,last_frame:Instant::now(),renders:0,current:None,bench:None,report:None,render_scale:1.,adapter};
+        if let Some(path)=initial{v.open(path,&cc.egui_ctx)}else{v.demo(100,100,&cc.egui_ctx)}v
+    }
+    fn launch(&mut self,ctx:&egui::Context,task:impl FnOnce()->anyhow::Result<model::Model>+Send+'static){
+        let (tx,rx)=mpsc::channel();self.loading=Some(rx);self.error=None;self.bench=None;self.report=None;let ctx=ctx.clone();
+        std::thread::spawn(move||{let start=Instant::now();let result=task().map(|model|Loaded{model,ms:start.elapsed().as_secs_f64()*1000.}).map_err(|e|format!("{e:#}"));let _=tx.send(result);ctx.request_repaint();});
+    }
+    fn open(&mut self,path:PathBuf,ctx:&egui::Context){self.current=Some(path.clone());self.launch(ctx,move||model::load(&path));}
+    fn demo(&mut self,n:u32,m:u32,ctx:&egui::Context){self.current=None;self.launch(ctx,move||Ok(model::torus(n,m)));}
+    fn poll_load(&mut self){
+        let result=match &self.loading{Some(rx)=>match rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Disconnected)=>Some(Err("Import thread stopped".into())),Err(mpsc::TryRecvError::Empty)=>None},None=>None};
+        if let Some(result)=result{self.loading=None;match result{Err(e)=>self.error=Some(e),Ok(loaded)=>{
+            let start=Instant::now();let m=loaded.model;
+            if let Err(e)=self.gpu.upload(&m){self.error=Some(e.to_string());return}
+            self.import_ms=loaded.ms;self.upload_ms=start.elapsed().as_secs_f64()*1000.;self.triangles=m.meshes.iter().map(|x|x.indices.len()/3).sum();self.vertices=m.meshes.iter().map(|x|x.vertices.len()).sum();
+            self.names=m.meshes.iter().enumerate().map(|(i,x)|(if x.name.is_empty(){format!("Mesh {i}")}else{x.name.clone()},x.indices.len()/3)).collect();self.visible=vec![true;self.names.len()];self.dimensions=m.dimensions.to_array();self.title=m.name;self.warnings=m.warnings;self.cam=Camera::default();self.dirty=true;
+        }}}
+    }
+    fn adjacent(&mut self,delta:isize,ctx:&egui::Context){let Some(current)=self.current.as_ref()else{return};let Some(dir)=current.parent()else{return};let Ok(entries)=std::fs::read_dir(dir)else{return};let mut files:Vec<_>=entries.filter_map(Result::ok).map(|x|x.path()).filter(|p|p.is_file()&&p.extension().and_then(|e|e.to_str()).is_some_and(|e|EXTENSIONS.contains(&e.to_lowercase().as_str()))).collect();files.sort_by_key(|p|p.file_name().unwrap_or_default().to_string_lossy().to_lowercase());if let Some(i)=files.iter().position(|p|p==current){let next=(i as isize+delta).rem_euclid(files.len() as isize) as usize;self.open(files[next].clone(),ctx);}}
+    fn start_bench(&mut self){if self.triangles==0||self.loading.is_some(){return}let now=Instant::now();self.cam=Camera::default();self.visible.fill(true);self.report=None;self.bench=Some(Bench{start:now,last:now,samples:vec![],elapsed:0.});self.dirty=true;}
+    fn finish_bench(&mut self){let Some(b)=self.bench.take()else{return};if b.samples.is_empty(){return}let mut times:Vec<f64>=b.samples.iter().map(|s|s.0).collect();times.sort_by(f64::total_cmp);let avg=times.iter().sum::<f64>()/times.len() as f64;let p95=times[((times.len()-1) as f64*0.95).ceil() as usize];let cpu=b.samples.iter().map(|s|s.1).sum::<f64>()/times.len() as f64;let size=self.gpu.size();let summary=format!("{:.1} FPS | mean {:.2} ms | p95 {:.2} ms | CPU submit {:.2} ms | {} samples",1000./avg,avg,p95,cpu,times.len());let mut csv=format!("# adapter: {}\n# model: {}\n# viewport: {}x{}\n# triangles: {}\n# vertices: {}\n# mode: {}\n# nearest: {}\n# import_ms: {:.3}\n# upload_cpu_ms: {:.3}\n# asset_gpu_bytes: {}\n# {}\nframe,interval_ms,cpu_submit_ms\n",self.adapter,self.title,size[0],size[1],self.triangles,self.vertices,self.mode,self.nearest,self.import_ms,self.upload_ms,self.gpu.bytes,summary);for (i,(dt,cpu)) in b.samples.iter().enumerate(){csv.push_str(&format!("{},{:.4},{:.4}\n",i+1,dt,cpu));}self.report=Some(Report{summary,csv});}
+}
+impl eframe::App for Viewer {
+    fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
+        self.poll_load();
+        if self.loading.is_none() && self.bench.is_none(){
+            let dropped=ctx.input(|i|i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).find(|p|p.extension().and_then(|x|x.to_str()).is_some_and(|x|EXTENSIONS.contains(&x.to_lowercase().as_str()))));if let Some(p)=dropped{self.open(p,ctx);}
+            if ctx.input(|i|i.key_pressed(egui::Key::Home)){self.cam=Camera::default();self.dirty=true;}
+            if ctx.input(|i|i.key_pressed(egui::Key::ArrowRight)){self.adjacent(1,ctx);}
+            if ctx.input(|i|i.key_pressed(egui::Key::ArrowLeft)){self.adjacent(-1,ctx);}
+        }
+        let locked=self.bench.is_some();
+        egui::TopBottomPanel::top("toolbar").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{
+            ui.add_enabled_ui(!locked&&self.loading.is_none(),|ui|{
+                if ui.button("Open...").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("3D models",EXTENSIONS).add_filter("All files",&["*"]).pick_file(){self.open(p,ctx);}}
+                if ui.button("<").on_hover_text("Previous file (Left)").clicked(){self.adjacent(-1,ctx);}
+                if ui.button(">").on_hover_text("Next file (Right)").clicked(){self.adjacent(1,ctx);}
+                if ui.button("Reload").clicked(){if let Some(p)=self.current.clone(){self.open(p,ctx);}}
+                if ui.button("Fit / Home").clicked(){self.cam=Camera::default();self.dirty=true;}
+                if ui.checkbox(&mut self.cam.ortho,"Ortho").changed(){self.dirty=true;}
+                if ui.checkbox(&mut self.spin,"Auto rotate").changed(){self.dirty=true;}
+                ui.separator();
+                let prev=self.mode;egui::ComboBox::from_id_salt("mode").selected_text(["Lit","Unlit","Solid","Normals","UV checker"][self.mode as usize]).show_ui(ui,|ui|{for (i,n) in ["Lit","Unlit","Solid","Normals","UV checker"].iter().enumerate(){ui.selectable_value(&mut self.mode,i as u32,*n);}});self.dirty|=prev!=self.mode;
+                if ui.checkbox(&mut self.nearest,"Nearest").changed(){self.dirty=true;}
+            });
+            if self.loading.is_some(){ui.spinner();ui.label("Importing...");}
+        });});
+        egui::SidePanel::right("info").default_width(260.).resizable(true).show(ctx,|ui|{
+            ui.heading("Native3D / Phase 2");ui.label(&self.adapter);ui.separator();ui.label(&self.title);ui.label(format!("Triangles: {}",self.triangles));ui.label(format!("Vertices: {}",self.vertices));ui.label(format!("Draw meshes: {}",self.names.len()));ui.label(format!("Size: {:.3} x {:.3} x {:.3} (source units)",self.dimensions[0],self.dimensions[1],self.dimensions[2]));ui.label(format!("Asset GPU buffers/textures: {:.1} MiB",self.gpu.bytes as f64/1048576.));ui.label(format!("Import: {:.1} ms | upload CPU: {:.1} ms",self.import_ms,self.upload_ms));let size=self.gpu.size();ui.label(format!("Viewport: {} x {} px",size[0],size[1]));ui.label(format!("3D submissions: {}",self.renders));if self.spin||locked{ui.label(format!("Frame interval: {:.1} ms | CPU: {:.2} ms",self.frame_ms,self.cpu_ms));}else{ui.small("Idle: 3D rendering only on changes");}
+            if let Some(e)=&self.error{ui.colored_label(egui::Color32::LIGHT_RED,e);}
+            if !self.warnings.is_empty(){egui::CollapsingHeader::new(format!("Warnings ({})",self.warnings.len())).show(ui,|ui|{for w in &self.warnings{ui.label(w);}});}
+            ui.separator();ui.add_enabled_ui(!locked,|ui|{
+                if ui.add(egui::Slider::new(&mut self.render_scale,0.5..=1.0).step_by(0.25).text("Resolution scale")).changed(){self.dirty=true;}
+                if ui.add(egui::Slider::new(&mut self.bg,0.02..=0.85).text("Background")).changed(){self.dirty=true;}
+                if ui.add(egui::Slider::new(&mut self.cutoff,0.0..=2.0).text("Alpha cutoff multiplier")).changed(){self.dirty=true;}
+                ui.collapsing("Meshes",|ui|{ui.horizontal(|ui|{if ui.button("All").clicked(){self.visible.fill(true);self.dirty=true;}if ui.button("None").clicked(){self.visible.fill(false);self.dirty=true;}});egui::ScrollArea::vertical().max_height(180.).show(ui,|ui|{for (i,(n,count)) in self.names.iter().enumerate(){if ui.checkbox(&mut self.visible[i],format!("{n} ({count})")).changed(){self.dirty=true;}}});});
+            });
+            ui.separator();ui.heading("Benchmark");ui.small("2 s warm-up + 10 s measured rotation. Keep the viewport unchanged.");
+            ui.add_enabled_ui(!locked&&self.loading.is_none(),|ui|{ui.horizontal_wrapped(|ui|{if ui.button("20k").clicked(){self.demo(100,100,ctx);}if ui.button("200k").clicked(){self.demo(400,250,ctx);}if ui.button("1M").clicked(){self.demo(1000,500,ctx);}if ui.button("Run").clicked(){self.start_bench();}});});
+            if let Some(b)=&self.bench{ui.add(egui::ProgressBar::new((b.elapsed/12.) as f32).show_percentage());if ui.button("Cancel").clicked(){self.bench=None;}}
+            if let Some(report)=&self.report{ui.label(&report.summary);if ui.button("Save CSV...").clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("native3d-benchmark.csv").save_file(){if let Err(e)=std::fs::write(p,&report.csv){self.error=Some(e.to_string());}}}}
+            ui.separator();ui.small("LMB orbit | RMB/MMB pan | wheel zoom | Home fit | Left/Right browse");ui.small("Static meshes only. No full PBR, bones or animation yet.");
+        });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{
+            let (rect,response)=ui.allocate_exact_size(ui.available_size().max(egui::vec2(1.,1.)),egui::Sense::click_and_drag());
+            let px=ctx.pixels_per_point()*self.render_scale;let size=[(rect.width()*px).round().max(1.) as u32,(rect.height()*px).round().max(1.) as u32];
+            if self.gpu.resize(size){self.dirty=true;if self.bench.is_some(){self.bench=None;self.error=Some("Benchmark cancelled: viewport resized".into());}}
+            if self.bench.is_none(){
+                let delta=ctx.input(|i|i.pointer.delta());if response.dragged_by(egui::PointerButton::Primary){self.cam.yaw-=delta.x*0.009;self.cam.pitch=(self.cam.pitch+delta.y*0.009).clamp(-1.55,1.55);self.dirty=true;}
+                if response.dragged_by(egui::PointerButton::Secondary)||response.dragged_by(egui::PointerButton::Middle){self.cam.pan(delta.x,delta.y,rect.height());self.dirty=true;}
+                if response.hovered(){let scroll=ctx.input(|i|i.smooth_scroll_delta.y);if scroll!=0.{self.cam.distance=(self.cam.distance*(-scroll*0.0025).exp()).clamp(0.025,250.);self.dirty=true;}}
+                if response.double_clicked(){self.cam=Camera::default();self.dirty=true;}
+            }
+            let now=Instant::now();if let Some(b)=&mut self.bench{b.elapsed=b.start.elapsed().as_secs_f64();self.cam.yaw=0.65+b.elapsed as f32*0.7;self.cam.pitch=0.4;self.dirty=true;}else if self.spin{let dt=now.duration_since(self.last_frame).as_secs_f32().min(0.05);self.cam.yaw+=dt*0.7;self.dirty=true;}
+            if self.dirty {let start=Instant::now();self.gpu.render(&self.cam,self.mode,self.cutoff,self.nearest,&self.visible,self.bg);self.cpu_ms=start.elapsed().as_secs_f64()*1000.;self.frame_ms=now.duration_since(self.last_frame).as_secs_f64()*1000.;self.last_frame=now;self.renders+=1;self.dirty=false;
+                if let Some(b)=&mut self.bench{let dt=now.duration_since(b.last).as_secs_f64()*1000.;b.last=now;if b.elapsed>=2.&&b.elapsed<=12.{b.samples.push((dt,self.cpu_ms));}}
+            }
+            if self.bench.as_ref().is_some_and(|b|b.elapsed>=12.){self.finish_bench();}
+            if let Some(id)=self.gpu.id{ui.painter().image(id,rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),egui::Color32::WHITE);}
+        });
+        if self.spin||self.bench.is_some(){ctx.request_repaint();}
+        if self.loading.is_some(){ctx.request_repaint_after(std::time::Duration::from_millis(100));}
+    }
+}
+fn main()->eframe::Result<()> {
+    let initial=std::env::args_os().nth(1).map(PathBuf::from);
+    let mut options=eframe::NativeOptions{renderer:eframe::Renderer::Wgpu,viewport:egui::ViewportBuilder::default().with_inner_size([1250.,800.]).with_min_inner_size([700.,420.]),vsync:false,..Default::default()};
+    options.wgpu_options.present_mode=eframe::wgpu::PresentMode::AutoNoVsync;
+    eframe::run_native("Native3D Viewer - experimental",options,Box::new(move|cc|Ok(Box::new(Viewer::new(cc,initial)))))
+}
