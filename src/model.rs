@@ -57,8 +57,8 @@ pub fn load(path:&Path)->Result<Model> {
     let mut materials=Vec::new();
     for m in scene.materials() {
         let mut mat=Material::default();
-        if let Some(c)=m.base_color() { mat.color=[c.r,c.g,c.b,c.a]; }
-        else if let Some(c)=m.diffuse_color(){mat.color=[c.r,c.g,c.b,1.0];}
+        if let Some(c)=m.base_color() { mat.color=[c.x,c.y,c.z,c.w]; }
+        else if let Some(c)=m.diffuse_color(){mat.color=[c.x,c.y,c.z,1.0];}
         if let Some(o)=m.opacity(){mat.color[3]=mat.color[3].min(o);}
         if let Some(tex)=m.base_color_texture(0).or_else(||m.texture(TextureType::Diffuse,0)) {
             mat.uv_channel=tex.uv_index as usize;
