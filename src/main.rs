@@ -41,6 +41,7 @@ struct ViewerSettings {
     ortho: bool,
     spin: bool,
     transparent_capture: bool,
+    dolly_zoom: bool,
 }
 
 impl Default for ViewerSettings {
@@ -56,6 +57,7 @@ impl Default for ViewerSettings {
             ortho: false,
             spin: false,
             transparent_capture: true,
+            dolly_zoom: false,
         }
     }
 }
@@ -476,6 +478,16 @@ impl eframe::App for Viewer {
                         self.mark_settings_dirty();
                         self.dirty = true;
                     }
+                    if ui.checkbox(&mut self.settings.dolly_zoom, "Dolly / cutaway")
+                        .on_hover_text("Move the camera physically through geometry. Off: optical close-up without near-plane cuts.")
+                        .changed()
+                    {
+                        if !self.settings.dolly_zoom {
+                            self.cam.protect_geometry();
+                        }
+                        self.mark_settings_dirty();
+                        self.dirty = true;
+                    }
                     if ui.checkbox(&mut self.spin, "Auto rotate").changed() {
                         self.mark_settings_dirty();
                         self.dirty = true;
@@ -682,7 +694,7 @@ impl eframe::App for Viewer {
                     }
                 }
                 ui.separator();
-                ui.small("LMB orbit | RMB/MMB pan | wheel zoom | Home fit | Left/Right browse");
+                ui.small("LMB orbit | RMB/MMB pan | wheel optical zoom (Dolly: physical) | Home fit | Left/Right browse");
                 ui.small("Static meshes only. No full PBR, bones or animation yet.");
             });
         egui::CentralPanel::default()
@@ -720,8 +732,7 @@ impl eframe::App for Viewer {
                     if response.hovered() {
                         let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
                         if scroll != 0. {
-                            self.cam.distance =
-                                (self.cam.distance * (-scroll * 0.0025).exp()).clamp(0.025, 250.);
+                            self.cam.zoom(scroll, self.settings.dolly_zoom);
                             self.dirty = true;
                         }
                     }
@@ -745,6 +756,9 @@ impl eframe::App for Viewer {
                     self.dirty = true;
                 }
                 if self.dirty {
+                    if self.bench.is_none() && !self.settings.dolly_zoom {
+                        self.cam.protect_geometry();
+                    }
                     let start = Instant::now();
                     self.gpu.render(
                         &self.cam,
@@ -829,5 +843,6 @@ spin = false
         assert!(settings.ortho && settings.nearest && settings.transparent_capture);
         let roundtrip: ViewerSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
         assert!(roundtrip.transparent_capture);
+        assert!(!settings.dolly_zoom && !roundtrip.dolly_zoom);
     }
 }

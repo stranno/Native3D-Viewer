@@ -1,9 +1,15 @@
-# Native3D Viewer — Phase 2 (v0.3.1 experimental)
+# Native3D Viewer — Phase 2 (v0.3.2 experimental)
 
 Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
 
 **Status: source prototype, not compiled or executed by the authoring environment.** No binary, performance result or confirmed format compatibility is claimed. Rust/Cargo and dependency downloads were unavailable here. CI and local builds are provided for validation. The included test cases have not run. No Cargo.lock was generated; commit it after the first successful build to lock transitive dependencies.
 
+
+## New in v0.3.2
+
+- Default wheel zoom now narrows the perspective field of view (or orthographic extent) when approaching the model instead of pushing the camera into its geometry. Zooming out beyond the home distance still moves the camera away. The camera stays in front of the normalized model, including after panning/orbiting. Minimum view scale is 0.001, approximately 3300x relative to the default target-plane magnification. This is a practical finite zoom limit; geometry outside the image is still normally clipped at the viewport edges.
+- Optional **Dolly / cutaway** restores physical camera movement for inspecting interiors, where near-plane clipping is expected. Turning it off restores safe camera placement while preserving target-plane scale, not necessarily perspective. The preference is saved as `dolly_zoom` in `settings.toml` (default false for existing settings).
+- Panning scales with optical magnification. PNG captures inherit the active projection and zoom. Home/fit and benchmarks continue to use the original default camera framing. No new render passes, shaders or dependencies. GPU behavior has not been tested in the authoring environment.
 
 ## New in v0.3.1
 

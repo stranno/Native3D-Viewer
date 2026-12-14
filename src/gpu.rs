@@ -26,6 +26,7 @@ pub struct Camera {
     pub yaw: f32,
     pub pitch: f32,
     pub distance: f32,
+    pub lens_zoom: f32,
     pub target: Vec3,
     pub ortho: bool,
 }
@@ -35,36 +36,70 @@ impl Default for Camera {
             yaw: 0.65,
             pitch: 0.4,
             distance: 3.3,
+            lens_zoom: 1.0,
             target: Vec3::ZERO,
             ortho: false,
         }
     }
 }
 impl Camera {
+    const HOME_DISTANCE: f32 = 3.3;
+    const MIN_SCALE: f32 = 0.001;
+    const NEAR: f32 = 0.001;
+    const FAR: f32 = 1000.0;
+
+    fn direction(&self) -> Vec3 {
+        Vec3::new(
+            self.yaw.sin() * self.pitch.cos(),
+            self.pitch.sin(),
+            self.yaw.cos() * self.pitch.cos(),
+        )
+    }
     pub fn eye(&self) -> Vec3 {
-        self.target
-            + self.distance
-                * Vec3::new(
-                    self.yaw.sin() * self.pitch.cos(),
-                    self.pitch.sin(),
-                    self.yaw.cos() * self.pitch.cos(),
-                )
+        self.target + self.distance * self.direction()
+    }
+    // All imported meshes are normalized into a unit bounding sphere.
+    // Keep that sphere in front of the camera even when orbiting a panned target.
+    fn safe_distance(&self) -> f32 {
+        Self::HOME_DISTANCE.max(1.05 - self.target.dot(self.direction()))
+    }
+    fn view_scale(&self) -> f32 {
+        self.distance / self.lens_zoom
+    }
+    pub fn protect_geometry(&mut self) {
+        let scale = self.view_scale().clamp(Self::MIN_SCALE, 250.0);
+        self.distance = scale.max(self.safe_distance());
+        self.lens_zoom = self.distance / scale;
+    }
+    pub fn zoom(&mut self, scroll: f32, dolly: bool) {
+        let scale = self.view_scale() * (-scroll * 0.0025).exp();
+        if dolly {
+            // Legacy physical camera movement, useful for inspecting interiors.
+            self.distance = scale.clamp(0.025, 250.0);
+            self.lens_zoom = 1.0;
+        } else {
+            let scale = scale.clamp(Self::MIN_SCALE, 250.0);
+            self.distance = scale.max(self.safe_distance());
+            self.lens_zoom = self.distance / scale;
+        }
     }
     pub fn pan(&mut self, dx: f32, dy: f32, viewport_height: f32) {
-        let f = (self.eye() - self.target).normalize();
+        let f = self.direction().normalize();
         let right = Vec3::Y.cross(f).normalize();
         let up = f.cross(right);
-        let s = self.distance * 0.83 / viewport_height.max(1.);
+        let s = self.view_scale() * 0.83 / viewport_height.max(1.);
         self.target += (-right * dx + up * dy) * s;
     }
     fn uniform(&self, aspect: f32, mode: u32, cutoff: f32) -> CameraUniform {
         let eye = self.eye();
         let view = Mat4::look_at_rh(eye, self.target, Vec3::Y);
-        let half = self.distance * (22.5_f32.to_radians()).tan();
+        let tan_half = (22.5_f32.to_radians()).tan() / self.lens_zoom;
+        let half = self.distance * tan_half;
         let proj = if self.ortho {
-            Mat4::orthographic_rh(-half * aspect, half * aspect, -half, half, 0.001, 1000.)
+            Mat4::orthographic_rh(-half * aspect, half * aspect, -half, half, Self::NEAR, Self::FAR)
         } else {
-            Mat4::perspective_rh(45_f32.to_radians(), aspect, 0.001, 1000.)
+            let fov = if self.lens_zoom == 1.0 { 45_f32.to_radians() } else { 2.0 * tan_half.atan() };
+            Mat4::perspective_rh(fov, aspect, Self::NEAR, Self::FAR)
         };
         CameraUniform {
             vp: (proj * view).to_cols_array_2d(),
@@ -684,5 +719,63 @@ impl Gpu {
         }
         RgbaImage::from_raw(size[0], size[1], pixels)
             .ok_or_else(|| anyhow::anyhow!("Failed to assemble PNG image"))
+    }
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+
+    #[test]
+    fn safe_zoom_keeps_eye_fixed_and_reaches_close_details() {
+        let mut cam = Camera::default();
+        let eye = cam.eye();
+        cam.zoom(10000.0, false);
+        assert!((cam.view_scale() - Camera::MIN_SCALE).abs() < 1e-6);
+        assert!((cam.eye() - eye).length() < 1e-5);
+        assert!(cam.lens_zoom > 3000.0);
+    }
+
+    #[test]
+    fn safe_orbit_keeps_normalized_scene_in_front_after_pan() {
+        let mut cam = Camera::default();
+        cam.target = Vec3::new(0.0, 0.0, -8.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.protect_geometry();
+        let depth = cam.eye().dot(cam.direction()) - 1.0;
+        assert!(depth > Camera::NEAR);
+        assert!((cam.view_scale() - Camera::HOME_DISTANCE).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dolly_is_optional_and_safe_mode_recovers() {
+        let mut cam = Camera::default();
+        cam.zoom(10000.0, true);
+        assert_eq!(cam.distance, 0.025);
+        assert_eq!(cam.lens_zoom, 1.0);
+        cam.protect_geometry();
+        assert!(cam.distance >= Camera::HOME_DISTANCE);
+        assert!((cam.view_scale() - 0.025).abs() < 1e-6);
+    }
+
+    #[test]
+    fn default_projection_matches_previous_release() {
+        let cam = Camera::default();
+        let aspect = 950.0 / 778.0;
+        let view = Mat4::look_at_rh(cam.eye(), cam.target, Vec3::Y);
+        let old = Mat4::perspective_rh(45_f32.to_radians(), aspect, 0.001, 1000.0) * view;
+        assert_eq!(cam.uniform(aspect, 0, 1.0).vp, old.to_cols_array_2d());
+    }
+
+    #[test]
+    fn close_projection_is_finite_in_both_modes() {
+        let mut cam = Camera::default();
+        cam.zoom(10000.0, false);
+        for ortho in [false, true] {
+            cam.ortho = ortho;
+            let u = cam.uniform(16.0 / 9.0, 0, 1.0);
+            assert!(u.vp.iter().flatten().all(|v| v.is_finite()));
+        }
     }
 }
