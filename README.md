@@ -1,4 +1,4 @@
-# Native3D Viewer — Phase 2 (v0.4.5 experimental)
+# Native3D Viewer — Phase 2 (v0.4.8 experimental)
 
 Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
 
@@ -162,3 +162,11 @@ References for format behavior (no upstream slicer source files included):
 - In a gallery's enlarged view, right-click the image for **Save image as...** or **Copy image**. Saving writes the exact embedded original bytes in its original format, with a filename suggestion and a save dialog. Copy decodes the original at its original resolution to RGBA and sends pixels to the OS clipboard, independently of the preview texture. The existing 32 MiB embedded-image and 32 megapixel decode limits still apply. Animated images are copied as a static decoded frame; saving preserves the original file.
 - When the original URL cannot be determined from metadata, a clearly labeled **Search MakerWorld** link opens a title search only when clicked. It is not a resolved model link; the title remains plain. Recognized DSM-form DesignerId values are considered, but arbitrary cloud IDs are not treated as public IDs. No automatic network lookup.
 - Added quick-xml and direct `arboard` 3 with image-data support (native clipboard). No shader, camera or render pipeline changes. Added tests for streaming parser equivalence to the previous DOM reader on fixture parts, XML truncation/limits, namespace attributes, original photo bytes and search URL encoding. Rust compilation, Windows clipboard behavior and real-world performance remain pending CI/device verification.
+
+
+## v0.4.8 — Maximized startup and crease-aware 3MF normals
+
+- Start with a native maximized window on every launch, using the OS work area rather than a saved client size. The window remains resizable/restorable and is not fullscreen. Older window dimensions in settings.toml are retained for compatibility but no longer control startup.
+- Generate 3MF corner normals with angle-weighted groups separated at approximately 30-degree changes in source face orientation. Previously, normals from all faces sharing a vertex were averaged before testing the angle, allowing perpendicular walls to tilt planar cap normals. The new groups use fixed reference directions; grouping is a heuristic, not a reconstruction of authored smoothing groups. Smooth low-angle curves retain interpolation; sharp edges and coplanar caps separated from their walls retain their own normals. Degenerate faces retain zero normals.
+- Apply corrected normals before paint subdivision and exact vertex welding, so Lit, Relief, Solid, Normals and PNG captures use the same result. Unlit, original positions and colors are unchanged. Uniform-paint simplification and vertex sharing may produce different imported counts. Extra normal-group storage and processing may change peak RAM, import time and GPU vertex counts; GPU stride, shader and draw pipeline are unchanged. Assimp/STEP normals are untouched.
+- Added regression tests for a painted extruded planar cap and gently curved normals. No new dependencies. Rust compilation, actual Windows window placement, image fidelity on the reported model and performance measurements still require validation.

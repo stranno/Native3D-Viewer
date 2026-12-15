@@ -372,6 +372,85 @@ impl VertexCache {
         id
     }
 }
+// 3MF contains triangle geometry, not authored vertex normals. Build
+// angle-weighted normal groups BEFORE averaging so that an extruded cap
+// never inherits the normals of its perpendicular walls. Primary groups
+// are indexed by source vertex; only vertices at creases allocate extras.
+const CREASE_COS:f32=0.8660254; // cos(30 degrees)
+const NO_NORMAL_GROUP:u32=u32::MAX;
+#[derive(Clone, Copy)]
+struct NormalGroup { anchor:Vec3, sum:Vec3, next:u32 }
+impl Default for NormalGroup {
+    fn default()->Self {Self{anchor:Vec3::ZERO,sum:Vec3::ZERO,next:NO_NORMAL_GROUP}}
+}
+struct NormalGroups { groups:Vec<NormalGroup>, extra:Vec<NormalGroup> }
+impl NormalGroups {
+    fn new(vertices:usize)->Self {Self{groups:vec![NormalGroup::default();vertices],extra:Vec::new()}}
+    fn get(&self,i:usize)->&NormalGroup {
+        if i<self.groups.len(){&self.groups[i]}else{&self.extra[i-self.groups.len()]}
+    }
+    fn get_mut(&mut self,i:usize)->&mut NormalGroup {
+        let primary=self.groups.len();
+        if i<primary{&mut self.groups[i]}else{&mut self.extra[i-primary]}
+    }
+    fn add(&mut self,vertex:usize,face:Vec3,weight:f32) {
+        if face==Vec3::ZERO || weight<=0. {return;}
+        let mut i=vertex;
+        loop {
+            let g=self.get_mut(i);
+            if g.anchor==Vec3::ZERO {g.anchor=face;g.sum=face*weight;return;}
+            // Fixed anchors make assignment reproducible in the second pass;
+            // the running average must not change which group a face joins.
+            if g.anchor.dot(face)>=CREASE_COS {g.sum+=face*weight;return;}
+            if g.next!=NO_NORMAL_GROUP {i=g.next as usize;continue;}
+            // At most one extra group per source corner. The 12M triangle
+            // and 36M source vertex limits keep this index below u32::MAX.
+            // Keep overflow separate: the first crease must not double the
+            // allocation of the entire primary vertex array.
+            let next=(self.groups.len()+self.extra.len()) as u32;
+            self.get_mut(i).next=next;
+            self.extra.push(NormalGroup{anchor:face,sum:face*weight,next:NO_NORMAL_GROUP});
+            return;
+        }
+    }
+    fn finish(&mut self) {
+        for g in self.groups.iter_mut().chain(self.extra.iter_mut()) {
+            let n=g.sum.normalize_or_zero();
+            // Preserve a constant planar direction exactly, also avoiding
+            // tiny differences due to differently weighted coplanar faces.
+            g.sum=if n==Vec3::ZERO || (n.dot(g.anchor)>0. && n.cross(g.anchor).length_squared()<=1e-12) {g.anchor}else{n};
+        }
+    }
+    fn normal(&self,vertex:usize,face:Vec3)->Vec3 {
+        if face==Vec3::ZERO{return face;}
+        let mut i=vertex;
+        loop {
+            let g=self.get(i);
+            if g.anchor.dot(face)>=CREASE_COS {
+                // A very wide group near the threshold must not tilt a
+                // corner by more than the chosen crease angle.
+                return if g.sum.dot(face)>=CREASE_COS {g.sum}else{face};
+            }
+            if g.next==NO_NORMAL_GROUP {return face;}
+            i=g.next as usize;
+        }
+    }
+    fn from_object(obj:&Object)->Self {
+        let mut result=Self::new(obj.positions.len());
+        for f in &obj.faces {
+            let p=f.v.map(|i|obj.positions[i]);
+            let n=(p[1]-p[0]).cross(p[2]-p[0]).normalize_or_zero();
+            if n==Vec3::ZERO {continue;}
+            for i in 0..3 {
+                let a=(p[(i+1)%3]-p[i]).normalize_or_zero();
+                let b=(p[(i+2)%3]-p[i]).normalize_or_zero();
+                let angle=a.dot(b).clamp(-1.,1.).acos();
+                result.add(f.v[i],n,angle);
+            }
+        }
+        result.finish();result
+    }
+}
 fn slot_color(project:&Project,slot:usize)->Option<Color>{slot.checked_sub(1).and_then(|i|project.filaments.get(i)).and_then(|f|f.color)}
 fn yup(v:Vec3)->Vec3 {Vec3::new(v.x,v.z,-v.y)}
 struct Builder<'a> {parts:&'a HashMap<String,Part>,assign:&'a Assignments, project:&'a mut Project, meshes:Vec<Mesh>,warnings:HashSet<String>, active:HashSet<(String,u32)>}
@@ -401,15 +480,7 @@ impl Builder<'_> {
         if !det.is_finite()||det.abs()<1e-20 {bail!("Singular 3MF transform");}
         let nmat=normal_matrix.inverse().transpose();
         let mut mesh=Mesh{name:if name.is_empty(){format!("3MF object {}",self.meshes.len()+1)}else{name.into()},vertices:vec![],indices:vec![],material:0};
-        let mut normals=vec![Vec3::ZERO;obj.positions.len()];
-        for f in &obj.faces {
-            let p=f.v.map(|i|obj.positions[i]);
-            let n=(p[1]-p[0]).cross(p[2]-p[0]).normalize_or_zero();
-            for i in 0..3 {
-                let a=(p[(i+1)%3]-p[i]).normalize_or_zero();let b=(p[(i+2)%3]-p[i]).normalize_or_zero();
-                let angle=a.dot(b).clamp(-1.,1.).acos();normals[f.v[i]]+=n*angle;
-            }
-        }
+        let normals=NormalGroups::from_object(obj);
         let mut cached=VertexCache::new();
         let transform=|p:Vec3,n:Vec3,c:Color|Vertex{p:yup(world.transform_point3(p)).to_array(),n:yup((nmat*n).normalize_or_zero()).to_array(),uv:[0.;2],color:color_linear(c)};
         let base_slot=slot.or_else(||(!self.project.filaments.is_empty()).then_some(1));
@@ -420,7 +491,7 @@ impl Builder<'_> {
             self.project.source_faces+=1;
             let p=f.v.map(|i|obj.positions[i]);
             let flat=(p[1]-p[0]).cross(p[2]-p[0]).normalize_or_zero();
-            let corner_normals=f.v.map(|i|{let n=normals[i].normalize_or_zero();if n.dot(flat)<0.7071068{flat}else{n}});
+            let corner_normals=f.v.map(|i|normals.normal(i,flat));
             let pid=f.pid.or(obj.pid);let first=f.prop[0].or(obj.pindex).unwrap_or(0);
             let cols:[Color;3]=std::array::from_fn(|i| {
                 let color=pid.and_then(|id|part.colors.get(&id)).and_then(|cs|cs.get(f.prop[i].unwrap_or(first))).copied();
@@ -655,6 +726,43 @@ fn parse_part_legacy(data:&[u8], path:&str)->Result<Part> {
         assert_eq!(c.raw_leaves,3);assert_eq!(c.leaves.len(),2);
         assert_eq!(c.leaves.iter().map(|x|x.1).collect::<Vec<_>>(),vec![1,2]);
         let unmerged=paint_decode_with("441",p,false).unwrap();assert_eq!(unmerged.leaves.len(),2);
+    }
+    #[test] fn crease_groups_keep_cap_flat_and_smooth_gentle_curves(){
+        let mut g=NormalGroups::new(1);
+        let n=Vec3::new(0.0,0.17364818,0.98480775).normalize();
+        g.add(0,Vec3::Z,2.0);g.add(0,Vec3::X,0.6);g.add(0,Vec3::Z,0.3);
+        g.finish();
+        assert_eq!(g.groups.len(),1);assert_eq!(g.extra.len(),1);
+        assert_eq!(g.normal(0,Vec3::Z),Vec3::Z);
+        assert_eq!(g.normal(0,Vec3::X),Vec3::X);
+        let mut smooth=NormalGroups::new(1);
+        smooth.add(0,Vec3::Z,1.0);smooth.add(0,n,1.0);smooth.finish();
+        assert_eq!(smooth.groups.len(),1);assert!(smooth.extra.is_empty());
+        let expected=(Vec3::Z+n).normalize();
+        assert!((smooth.normal(0,Vec3::Z)-expected).length()<1e-6);
+        assert_eq!(smooth.normal(0,Vec3::Z),smooth.normal(0,n));
+        assert_eq!(smooth.normal(0,Vec3::ZERO),Vec3::ZERO);
+    }
+    #[test] fn extruded_planar_cap_keeps_normals_through_paint_and_welding(){
+        // Three coplanar cap faces and a perpendicular wall sharing cap
+        // vertices, as on extruded text. The cap occupies 180 degrees
+        // at vertex 0, the wall 90; averaging first tilts that cap corner
+        // by ~26.6 degrees. Mixed paint creates new corners.
+        let face=|v,paint:Option<&str>|Face{v,pid:None,prop:[None;3],paint:paint.map(str::to_owned)};
+        let obj=Object{name:"cap".into(),pid:None,pindex:None,
+            positions:vec![Vec3::ZERO,Vec3::X,Vec3::new(1.,1.,0.),Vec3::new(-1.,1.,0.),Vec3::NEG_X,Vec3::NEG_Z,Vec3::new(1.,0.,-1.)],
+            faces:vec![face([0,1,2],Some("481")),face([0,2,3],None),face([0,3,4],None),face([0,5,6],None),face([0,6,1],None)],components:vec![]};
+        let part=Part{unit:1.,objects:HashMap::new(),colors:HashMap::new(),build:vec![],metadata:BTreeMap::new()};
+        let parts=HashMap::new();let assign=Assignments::default();
+        let mut project=Project{filaments:vec![Filament{color:Some([255,0,0,255]),kind:String::new(),profile:String::new()},Filament{color:Some([0,0,255,255]),kind:String::new(),profile:String::new()}],..Default::default()};
+        let mut builder=Builder{parts:&parts,assign:&assign,project:&mut project,meshes:vec![],warnings:HashSet::new(),active:HashSet::new()};
+        builder.mesh(&obj,&part,Mat4::IDENTITY,None,"cap").unwrap();
+        let mesh=&builder.meshes[0];assert_eq!(mesh.indices.len(),18);
+        // First 4 triangles (2 painted leaves + 2 original) are the cap;
+        // the remaining 2 are the side. Y-up converts +Z to +Y.
+        for &i in &mesh.indices[..12] {assert_eq!(Vec3::from(mesh.vertices[i as usize].n),Vec3::Y);}
+        for &i in &mesh.indices[12..] {assert_eq!(Vec3::from(mesh.vertices[i as usize].n),Vec3::Z);}
+        assert!(mesh.vertices.iter().any(|v|v.color[2]>0.9));
     }
     #[test] fn exact_vertex_cache_preserves_color_and_normal_seams(){
         let mut cache=VertexCache::new();let mut vertices=Vec::new();

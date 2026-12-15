@@ -923,8 +923,11 @@ fn main() -> eframe::Result<()> {
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([settings.window_width, settings.window_height])
+            // Let the OS choose the maximized work area (including DPI and
+            // taskbar); do not combine this with the previous client size.
+            .with_maximized(true)
             .with_min_inner_size([700., 420.]),
+        persist_window: false,
         vsync: false,
         ..Default::default()
     };
