@@ -110,6 +110,29 @@ pub fn ranges(vertices:&[Vertex],indices:&[u32],spatial:bool)->Vec<DrawRange>{
     indices.chunks(step).enumerate().map(|(i,idx)|DrawRange{indices:(i*step) as u32..(i*step+idx.len()) as u32,bounds:Bounds::from_indices(vertices,idx)}).collect()
 }
 
+/// Stable fit proxy, independent of triangle ordering, GPU buffer splitting,
+/// and vertex packing. Exact referenced positions for ordinary models; large
+/// meshes use tight bounds of occupied spatial cells, never index-order chunks.
+/// Cell bounds enclose every referenced vertex, so fitting cannot crop a face.
+pub fn fit_points(vertices:&[Vertex],indices:&[u32])->Vec<Vec3>{
+    let mut used=vec![false;vertices.len()];
+    for &i in indices{used[i as usize]=true;}
+    let count=used.iter().filter(|&&b|b).count();
+    let positions=||vertices.iter().zip(used.iter()).filter_map(|(v,&b)|b.then_some(Vec3::from(v.p)));
+    if count<=300_000{return positions().collect()}
+    const N:usize=32;
+    let mut whole=Bounds::empty();for p in positions(){whole.add(p);}
+    if !whole.valid(){return vec![]}
+    let extent=(whole.max-whole.min).max(Vec3::splat(1e-12));
+    let mut cells=vec![Bounds::empty();N*N*N];
+    for p in positions(){
+        let t=((p-whole.min)/extent).clamp(Vec3::ZERO,Vec3::ONE)*(N as f32);
+        let x=(t.x as usize).min(N-1);let y=(t.y as usize).min(N-1);let z=(t.z as usize).min(N-1);
+        cells[(z*N+y)*N+x].add(p);
+    }
+    cells.into_iter().filter(|b|b.valid()).flat_map(Bounds::corners).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +147,16 @@ mod tests {
         let b=|x,y,z|Bounds{min:Vec3::new(x,y,z),max:Vec3::new(x+0.1,y+0.1,z+0.1)};
         assert!(f.intersects(b(0.,0.,0.)));assert!(f.intersects(b(0.99,0.,0.5)));assert!(!f.intersects(b(1.2,0.,0.5)));assert!(!f.intersects(b(0.,0.,-0.2)));assert!(!f.intersects(b(0.,0.,1.2)));
         assert!(f.intersects(Bounds{min:Vec3::splat(-5.),max:Vec3::splat(5.)}));
+    }
+    #[test] fn fit_ignores_index_order_and_unused_vertices(){
+        let vs=[v(0.,0.,0.),v(1.,0.,0.),v(0.,1.,0.),v(2.,2.,0.),v(999.,999.,999.)];
+        let a=fit_points(&vs,&[0,1,2,2,1,3]);let b=fit_points(&vs,&[2,1,3,0,1,2]);assert_eq!(a,b);assert_eq!(a.len(),4);
+        let rev:Vec<_>=vs.iter().rev().copied().collect();let mut c=fit_points(&rev,&[4,3,2,2,3,1]);c.reverse();assert_eq!(a,c);
+    }
+    #[test] fn fit_large_proxy_independent_of_order(){
+        let vs:Vec<_>=(0..300_003).map(|i|v((i%503) as f32/503.,(i/503) as f32/600.,0.)).collect();
+        let a:Vec<u32>=(0..vs.len() as u32).collect();let mut b=a.clone();b.reverse();
+        assert_eq!(fit_points(&vs,&a),fit_points(&vs,&b));
     }
     #[test] fn bounds_ignore_unused_vertices(){let vs=[v(0.,0.,0.),v(1.,0.,0.),v(0.,1.,0.),v(99.,99.,99.)];let r=ranges(&vs,&[0,1,2],true);assert_eq!(r[0].bounds.max,Vec3::new(1.,1.,0.));}
 }

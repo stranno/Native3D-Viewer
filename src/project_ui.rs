@@ -2,25 +2,111 @@
 use crate::three_mf::Project;
 use eframe::egui;
 
+use crate::project_content::{description,metadata,model_url};
+use std::{fs::File,path::Path};
+use zip::ZipArchive;
+
+#[derive(Default)]
+struct Gallery {
+    ready: bool,
+    thumbs: Vec<Option<egui::TextureHandle>>,
+    selected: usize,
+    full: Option<egui::TextureHandle>,
+    attempted: Option<usize>,
+    expanded: bool,
+}
+fn texture(ctx:&egui::Context,name:&str,im:image::RgbaImage)->egui::TextureHandle{
+    let size=[im.width() as usize,im.height() as usize];
+    ctx.load_texture(name,egui::ColorImage::from_rgba_unmultiplied(size,im.as_raw()),egui::TextureOptions::LINEAR)
+}
+fn fit_image(size:egui::Vec2,max:egui::Vec2)->egui::Vec2{
+    size*(max.x.max(1.)/size.x).min(max.y.max(1.)/size.y)
+}
+impl Gallery {
+    fn prepare(&mut self,ctx:&egui::Context,archive:&Path,paths:&[String]){
+        if self.ready{return}
+        self.ready=true;
+        let mut zip=File::open(archive).ok().and_then(|f|ZipArchive::new(f).ok());
+        self.thumbs=paths.iter().map(|name|zip.as_mut().and_then(|z|crate::three_mf::read_picture(z,name,192)).map(|im|texture(ctx,name,im))).collect();
+    }
+    fn select(&mut self,ctx:&egui::Context,archive:&Path,paths:&[String]){
+        if self.attempted==Some(self.selected){return}
+        self.attempted=Some(self.selected);self.full=None;
+        let Some(name)=paths.get(self.selected)else{return};
+        let Some(mut z)=File::open(archive).ok().and_then(|f|ZipArchive::new(f).ok())else{return};
+        // Keep only one high-resolution image per gallery in GPU memory.
+        let limit=ctx.input(|i|i.max_texture_side).clamp(1,4096) as u32;
+        self.full=crate::three_mf::read_picture(&mut z,name,limit).map(|im|texture(ctx,name,im));
+    }
+    fn show(&mut self,ui:&mut egui::Ui,archive:&Path,paths:&[String],heading:&str){
+        if paths.is_empty(){return}
+        self.prepare(ui.ctx(),archive,paths);self.select(ui.ctx(),archive,paths);
+        ui.heading(heading);
+        if let Some(tex)=self.full.as_ref().or_else(||self.thumbs.get(self.selected).and_then(Option::as_ref)){
+            let size=fit_image(tex.size_vec2(),egui::vec2(ui.available_width(),350.));
+            let clicked=ui.vertical_centered(|ui|ui.add(egui::Image::new((tex.id(),size)).sense(egui::Sense::click())).on_hover_text("Click to enlarge").clicked()).inner;
+            if clicked{self.expanded=true;}
+        }else{ui.label("Picture could not be decoded (missing file, unsupported format or size limit).");}
+        ui.horizontal(|ui|{
+            if ui.button("<").clicked(){self.selected=(self.selected+paths.len()-1)%paths.len();}
+            ui.label(format!("{} / {}",self.selected+1,paths.len()));
+            if ui.button(">").clicked(){self.selected=(self.selected+1)%paths.len();}
+            if ui.button("Enlarge").clicked(){self.expanded=true;}
+        });
+        egui::ScrollArea::horizontal().id_salt(heading).show(ui,|ui|{
+            ui.horizontal(|ui|{
+                for (i,t) in self.thumbs.iter().enumerate(){
+                    if let Some(t)=t{
+                        let size=fit_image(t.size_vec2(),egui::vec2(112.,82.));
+                        if ui.add(egui::ImageButton::new(egui::Image::new((t.id(),size))).selected(i==self.selected)).on_hover_text(format!("Picture {}",i+1)).clicked(){self.selected=i;}
+                    }else if ui.selectable_label(i==self.selected,format!("{} (unavailable)",i+1)).clicked(){self.selected=i;}
+                }
+            });
+        });
+        // Re-select after a thumbnail or arrow click so the enlarged image
+        // and the counter agree in the same frame.
+        if self.attempted!=Some(self.selected){ui.ctx().request_repaint();self.select(ui.ctx(),archive,paths);}
+    }
+    fn enlarged(&mut self,ctx:&egui::Context,archive:&Path,paths:&[String],heading:&str){
+        if !self.expanded||paths.is_empty(){return}
+        self.select(ctx,archive,paths);
+        let screen=ctx.input(|i|i.screen_rect().size());
+        let mut open=self.expanded;
+        egui::Window::new(format!("{heading} — full view"))
+            .open(&mut open).default_size([screen.x*0.86,screen.y*0.78]).resizable(true)
+            .show(ctx,|ui|{
+                ui.horizontal(|ui|{
+                    if ui.button("< Previous").clicked(){self.selected=(self.selected+paths.len()-1)%paths.len();}
+                    ui.label(format!("{} / {}",self.selected+1,paths.len()));
+                    if ui.button("Next >").clicked(){self.selected=(self.selected+1)%paths.len();}
+                });
+                self.select(ctx,archive,paths);
+                if let Some(tex)=self.full.as_ref().or_else(||self.thumbs.get(self.selected).and_then(Option::as_ref)){
+                    let size=fit_image(tex.size_vec2(),egui::vec2(ui.available_width(),(screen.y*0.72).min(ui.available_height().max(100.))));
+                    ui.vertical_centered(|ui|{ui.image((tex.id(),size));});
+                }else{ui.label("Picture unavailable.");}
+            });
+        self.expanded=open;
+    }
+}
+
 #[derive(Default)]
 pub struct ProjectUi {
     pub open: bool,
     tab: usize,
     filter: String,
-    thumbnail: Option<egui::TextureHandle>,
+    model_gallery: Gallery,
+    profile_gallery: Gallery,
+    text: Option<(String,String,Option<String>)>,
 }
 impl ProjectUi {
     pub fn show(&mut self, ctx:&egui::Context, p:&Project) {
         if !self.open { return; }
-        if self.thumbnail.is_none() {
-            if let Some(im)=&p.thumbnail {
-                let size=[im.width() as usize,im.height() as usize];
-                self.thumbnail=Some(ctx.load_texture("project-cover",egui::ColorImage::from_rgba_unmultiplied(size,im.as_raw()),egui::TextureOptions::LINEAR));
-            }
-        }
-        let Self{open,tab,filter,thumbnail}=self;
+        if self.text.is_none(){self.text=Some((metadata(&p.metadata,"Description").map(description).unwrap_or_default(),metadata(&p.metadata,"ProfileDescription").map(description).unwrap_or_default(),model_url(&p.metadata)));}
+        let Self{open,tab,filter,model_gallery,profile_gallery,text}=self;
+        let (desc,profile_desc,url)=text.as_ref().expect("project text initialized");
         egui::Window::new("3MF Project")
-            .open(open).default_size([620.,560.]).resizable(true)
+            .open(&mut *open).default_size([780.,680.]).resizable(true)
             .show(ctx,|ui| {
                 ui.horizontal(|ui| {
                     for (i,t) in ["Overview","Print profile","Object settings"].into_iter().enumerate(){ui.selectable_value(tab,i,t);}
@@ -29,16 +115,22 @@ impl ProjectUi {
                 egui::ScrollArea::vertical().id_salt("project-scroll").show(ui,|ui| {
                     match *tab {
                         0=>{
-                            if let Some(tex)=thumbnail.as_ref() {
-                                let size=tex.size_vec2();let factor=(ui.available_width()/size.x).min(320./size.y).min(1.);
-                                ui.image((tex.id(),size*factor));
-                                ui.small("Stored project thumbnail (not a live render)");
+                            model_gallery.show(ui,&p.archive,&p.model_pictures,"Model pictures");
+                            if p.model_pictures.is_empty()&&p.profile_pictures.is_empty(){ui.small("No author pictures embedded in this project.");}
+                            ui.add_space(8.);
+                            let title=metadata(&p.metadata,"Title").or_else(||metadata(&p.metadata,"ProfileTitle")).unwrap_or("Untitled project");
+                            let title=html_escape::decode_html_entities(title);
+                            if let Some(url)=url{ui.hyperlink_to(egui::RichText::new(title.as_ref()).heading(),url.as_str()).on_hover_text(url.as_str());}else{ui.heading(title.as_ref());}
+                            if let Some(author)=metadata(&p.metadata,"Designer"){ui.label(html_escape::decode_html_entities(author).as_ref());}
+                            if !desc.is_empty(){ui.separator();ui.heading("Description");show_description(ui,desc);}
+                            if metadata(&p.metadata,"ProfileTitle").is_some()||!profile_desc.is_empty()||!p.profile_pictures.is_empty(){
+                                ui.separator();ui.heading("Profile information");
+                                if let Some(name)=metadata(&p.metadata,"ProfileTitle"){ui.strong(html_escape::decode_html_entities(name).as_ref());}
+                                if let Some(author)=metadata(&p.metadata,"ProfileUserName"){ui.label(html_escape::decode_html_entities(author).as_ref());}
+                                profile_gallery.show(ui,&p.archive,&p.profile_pictures,"Profile pictures");
+                                if !profile_desc.is_empty(){show_description(ui,profile_desc);}
                             }
-                            for key in ["Title","ProfileTitle","Designer","ProfileUserName","Description","ProfileDescription","Application"] {
-                                for (k,v) in &p.metadata {
-                                    if k.rsplit(':').next()==Some(key) && !v.is_empty(){ui.label(format!("{k}: {v}"));}
-                                }
-                            }
+                            if let Some(app)=metadata(&p.metadata,"Application"){ui.small(app);}
                             ui.separator();
                             ui.label(format!("Original triangle instances: {}",p.source_faces));
                             ui.label(format!("Paint-coded triangle instances: {}",p.painted_faces));
@@ -82,5 +174,15 @@ impl ProjectUi {
                     }
                 });
             });
+        if *open{
+            model_gallery.enlarged(ctx,&p.archive,&p.model_pictures,"Model pictures");
+            profile_gallery.enlarged(ctx,&p.archive,&p.profile_pictures,"Profile pictures");
+        }
+    }
+}
+fn show_description(ui:&mut egui::Ui,s:&str){
+    for paragraph in s.split("\n\n").filter(|p|!p.trim().is_empty()){
+        ui.add(egui::Label::new(egui::RichText::new(paragraph).size(14.)).wrap().selectable(true));
+        ui.add_space(4.);
     }
 }

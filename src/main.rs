@@ -6,6 +6,7 @@ mod model;
 mod step;
 mod three_mf;
 mod project_ui;
+mod project_content;
 
 use eframe::egui;
 use gpu::{Camera, Gpu};
@@ -67,9 +68,9 @@ impl Default for ViewerSettings {
             spin: false,
             transparent_capture: true,
             dolly_zoom: false,
-            optimize_meshes: true,
-            spatial_culling: true,
-            packed_3mf: false,
+            optimize_meshes: false,
+            spatial_culling: false,
+            packed_3mf: true,
         }
     }
 }
@@ -665,6 +666,10 @@ impl eframe::App for Viewer {
                         if ui.checkbox(&mut self.settings.optimize_meshes, "Optimize large opaque meshes").on_hover_text("Spatial grouping and vertex-cache optimization; applies on open/reload.").changed(){self.mark_settings_dirty();}
                         if ui.checkbox(&mut self.settings.spatial_culling, "Skip off-screen blocks").changed(){self.gpu.spatial_culling=self.settings.spatial_culling;self.mark_settings_dirty();self.dirty=true;}
                         if ui.checkbox(&mut self.settings.packed_3mf, "Compact 3MF vertices (20 B)").on_hover_text("Optional quantized normals and 8-bit palette; applies on open/reload. Falls back to full precision for unsupported data.").changed(){self.mark_settings_dirty();}
+                        if ui.button("Recommended defaults").on_hover_text("Compact 20 B on; other optimizations off. Reload to apply.").clicked(){
+                            self.settings.optimize_meshes=false;self.settings.spatial_culling=false;self.settings.packed_3mf=true;
+                            self.gpu.spatial_culling=false;self.mark_settings_dirty();self.dirty=true;
+                        }
                         ui.small("Cache and compact layout: reload to apply. No LOD or decimation.");
                         ui.small(format!("Optimized meshes: {} | spatial blocks: {}",self.optimized_mesh_count,self.gpu.spatial_batches()));
                     });
@@ -925,6 +930,6 @@ spin = false
         let roundtrip: ViewerSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
         assert!(roundtrip.transparent_capture);
         assert!(!settings.dolly_zoom && !roundtrip.dolly_zoom);
-        assert!(roundtrip.optimize_meshes && roundtrip.spatial_culling && !roundtrip.packed_3mf);
+        assert!(!roundtrip.optimize_meshes && !roundtrip.spatial_culling && roundtrip.packed_3mf);
     }
 }

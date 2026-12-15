@@ -446,7 +446,7 @@ impl Gpu {
             opaque,
             opaque_3mf,
             compact_3mf: false,
-            packed_3mf: false, opaque_packed, spatial_culling:true,
+            packed_3mf: false, opaque_packed, spatial_culling:false,
             blend,
             samplers,
             meshes: vec![],
@@ -642,6 +642,7 @@ impl Gpu {
             let spatial=optimized.get(source_mesh).copied().unwrap_or(false);
             // Validate before bounds calculation, including the original fast path.
             if m.indices.iter().any(|&i|i as usize>=m.vertices.len()) {anyhow::bail!("Invalid mesh index");}
+            let mut source_fit=Some(geometry::fit_points(&m.vertices,&m.indices));
             for_each_mesh_batch(&m.vertices, &m.indices, limits.max_buffer_size, stride, |vertices, indices| {
                 let v = if packed_3mf {
                     let packed:Vec<Packed3mfVertex>=vertices.iter().map(|v|Packed3mfVertex::try_from_vertex(v).expect("validated packed vertex")).collect();
@@ -667,10 +668,7 @@ impl Gpu {
                 });
                 bytes += v.size() + i.size();
                 let ranges=geometry::ranges(vertices,indices,spatial);
-                let fit_points=if vertices.len()<=2048 {
-                    let mut used=vec![false;vertices.len()];for &j in indices{used[j as usize]=true;}
-                    vertices.iter().zip(used).filter_map(|(v,yes)|yes.then_some(Vec3::from(v.p))).collect()
-                } else {indices.chunks(8192*3).flat_map(|chunk|geometry::Bounds::from_indices(vertices,chunk).corners()).collect()};
+                let fit_points=source_fit.take().unwrap_or_default();
                 meshes.push(GpuMesh {
                     v, i, ranges, fit_points, spatial,
                     material: m.material,

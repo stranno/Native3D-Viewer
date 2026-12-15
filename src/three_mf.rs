@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use roxmltree::{Document, Node};
 use serde_json::Value;
-use std::{collections::{BTreeMap, HashMap, HashSet}, fs::File, io::Read, path::Path};
+use std::{collections::{BTreeMap, HashMap, HashSet}, fs::File, io::Read, path::{Path,PathBuf}};
 use zip::ZipArchive;
 
 type Color = [u8;4];
@@ -20,7 +20,9 @@ pub struct Project {
     pub plates: Vec<String>,
     pub details: Vec<(String,String)>,
     pub slice_details: Vec<(String,String)>,
-    pub thumbnail: Option<image::RgbaImage>,
+    pub archive: PathBuf,
+    pub model_pictures: Vec<String>,
+    pub profile_pictures: Vec<String>,
     pub source_faces: usize,
     pub painted_faces: usize,
     pub rendered_faces: usize,
@@ -343,24 +345,39 @@ impl Builder<'_> {
         if !mesh.indices.is_empty(){self.project.indexed_vertices+=mesh.vertices.len();self.meshes.push(mesh);}Ok(())
     }
 }
-fn thumbnail(z:&mut ZipArchive<File>,name:&str)->Option<image::RgbaImage>{
-    let bytes=read_entry(z,name).ok()??;
+/// Decode only on explicit Project inspection, not on model import. Read
+/// directly from the ZIP without extracting arbitrary files to disk.
+pub fn read_picture(z:&mut ZipArchive<File>,name:&str,max_side:u32)->Option<image::RgbaImage>{
+    if crate::project_content::picture_group(name).is_none(){return None}
+    let mut f=z.by_name(name).ok()?;
+    const PHOTO_BYTES:u64=32*1024*1024;
+    if f.size()>PHOTO_BYTES{return None}
+    let mut bytes=Vec::new();(&mut f).take(PHOTO_BYTES+1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64>PHOTO_BYTES{return None}
     let reader=image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?;
     let (w,h)=reader.into_dimensions().ok()?;
-    if w==0||h==0||u64::from(w)*u64::from(h)>16_000_000{return None;}
+    if w==0||h==0||u64::from(w)*u64::from(h)>32_000_000{return None;}
     let im=image::load_from_memory(&bytes).ok()?;
-    Some(im.thumbnail(640,640).to_rgba8())
+    Some(if w.max(h)>max_side{im.resize(max_side,max_side,image::imageops::FilterType::Lanczos3).to_rgba8()}else{im.to_rgba8()})
+}
+fn collect_pictures(z:&ZipArchive<File>,project:&mut Project){
+    use crate::project_content::{metadata,picture_group,sort_pictures};
+    for name in z.file_names(){match picture_group(name){Some(0)=>project.model_pictures.push(name.to_owned()),Some(1)=>project.profile_pictures.push(name.to_owned()),_=>{}}}
+    // ZipArchive::file_names is not required to return entries in archive order.
+    // Stable lexical order, cover first, produces repeatable galleries.
+    project.model_pictures.sort();project.profile_pictures.sort();
+    sort_pictures(&mut project.model_pictures,metadata(&project.metadata,"DesignerCover"));
+    sort_pictures(&mut project.profile_pictures,metadata(&project.metadata,"ProfileCover"));
 }
 pub fn load(path:&Path)->Result<(Model,Project)> {
     let mut z=ZipArchive::new(File::open(path)?)?;
-    let mut root="3D/3dmodel.model".to_owned(); let mut cover=None;
+    let mut root="3D/3dmodel.model".to_owned();
     if let Some(bytes)=read_entry(&mut z,"_rels/.rels")? {
         let doc=Document::parse(std::str::from_utf8(&bytes)?)?;
         for n in doc.descendants().filter(|&n|tag(n,"Relationship")) {
             if n.attribute("TargetMode")==Some("External"){continue;}
             if let (Some(ty),Some(t))=(n.attribute("Type"),n.attribute("Target")) {
                 if ty.ends_with("/3dmodel"){root=package_path("",t)?;}
-                else if ty.ends_with("/metadata/thumbnail"){cover=Some(package_path("",t)?);}
             }
         }
     }
@@ -375,7 +392,7 @@ pub fn load(path:&Path)->Result<(Model,Project)> {
         parts.insert(p,parsed);
     }
     let rp=&parts[&root];
-    let mut project=Project{metadata:rp.metadata.clone(),..Default::default()};
+    let mut project=Project{metadata:rp.metadata.clone(),archive:path.canonicalize().unwrap_or_else(|_|path.to_owned()),..Default::default()};
     let mut warnings=Vec::new();
     if parts.values().any(|p|p.unit!=rp.unit){warnings.push("3MF contains mixed model-part units; verify assembly placement.".into());}
     if let Some(data)=read_entry(&mut z,"Metadata/project_settings.config")? {if let Err(e)=parse_settings(&data,&mut project){warnings.push(format!("Project settings unavailable: {e}"));}}
@@ -392,8 +409,7 @@ pub fn load(path:&Path)->Result<(Model,Project)> {
             },None=>warnings.push("Unable to read stored slice information.".into())
         }
     }
-    let profile_cover=project.metadata.iter().find(|(k,_)|k.rsplit(':').next()==Some("ProfileCover")).and_then(|(_,v)|package_path("",v).ok());
-    project.thumbnail=profile_cover.as_deref().and_then(|p|thumbnail(&mut z,p)).or_else(||cover.as_deref().and_then(|p|thumbnail(&mut z,p))).or_else(||thumbnail(&mut z,"Metadata/plate_1.png"));
+    collect_pictures(&z,&mut project);
     let mut builder=Builder{parts:&parts,assign:&assignments,project:&mut project,meshes:vec![],warnings:HashSet::new(),active:HashSet::new()};
     for r in &rp.build {
         let (name,slot)=assignments.objects.get(&r.id).map(|(n,s)|(n.as_str(),*s)).unwrap_or(("",None));
@@ -469,6 +485,19 @@ mod tests {
         let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/standard_materials.3mf");
         let (m,p)=load(&path).unwrap();assert_eq!(p.rendered_faces,4);assert!(p.filaments.is_empty());
         assert!((m.dimensions.x-10.).abs()<0.001);assert!(m.meshes[0].vertices.iter().any(|v|v.color[2]>0.9&&v.color[0]<0.1));
+    }
+    #[test] fn gallery_fixture_import(){
+        let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project_gallery.3mf");
+        let (m,p)=load(&path).unwrap();assert_eq!(p.rendered_faces,5);assert_eq!(m.meshes.len(),1);
+        assert_eq!(p.model_pictures.len(),3);assert_eq!(p.profile_pictures.len(),2);
+        assert!(p.model_pictures[0].ends_with("b.png"));assert!(p.profile_pictures[0].ends_with("p.jpg"));
+        let mut zip=ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        for name in p.model_pictures.iter().chain(&p.profile_pictures){assert!(read_picture(&mut zip,name,192).is_some());}
+        assert!(read_picture(&mut zip,"Metadata/plate_1.png",192).is_none());
+        assert!(read_picture(&mut zip,"Auxiliaries/.thumbnails/thumbnail_3mf.png",192).is_none());
+        assert_eq!(crate::project_content::model_url(&p.metadata).as_deref(),Some("https://example.com/model"));
+        let desc=crate::project_content::description(crate::project_content::metadata(&p.metadata,"Description").unwrap());
+        assert_eq!(desc,"Fish & chips 🐟\n\n1. First\n2. Second\n\nA\nB");
     }
     #[test] fn fixture_import(){
         let p=Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/painted_project.3mf");
