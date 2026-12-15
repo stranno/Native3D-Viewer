@@ -108,11 +108,76 @@ impl Camera {
         }
     }
 }
+// Keep the fast path (one indexed draw, original vertex/index buffers) for
+// ordinary meshes. Only remap indices when a single buffer exceeds the device
+// limit. Chunking preserves complete triangles and every vertex attribute.
+fn for_each_mesh_batch(
+    vertices: &[Vertex],
+    indices: &[u32],
+    max_buffer_bytes: u64,
+    mut emit: impl FnMut(&[Vertex], &[u32]),
+) -> anyhow::Result<()> {
+    let stride = std::mem::size_of::<Vertex>() as u64;
+    if indices.is_empty() { return Ok(()); }
+    if indices.len() % 3 != 0 || vertices.is_empty() {
+        anyhow::bail!("Invalid triangle mesh");
+    }
+    if vertices.len() as u64 <= max_buffer_bytes / stride
+        && indices.len() as u64 <= (max_buffer_bytes / 4).min(u32::MAX as u64)
+    {
+        emit(vertices, indices);
+        return Ok(());
+    }
+
+    // Smaller temporary batches bound the CPU remapping workspace and avoid
+    // requiring another large contiguous GPU allocation during the upload.
+    let batch_bytes = max_buffer_bytes.min(64 * 1024 * 1024);
+    let max_vertices = (batch_bytes / stride).min(u32::MAX as u64) as usize;
+    let max_indices = (batch_bytes / 4).min(u32::MAX as u64) as usize;
+    if max_vertices < 3 || max_indices < 3 {
+        anyhow::bail!("GPU buffer limit ({max_buffer_bytes} bytes) cannot hold one triangle");
+    }
+    let mut remap = HashMap::<u32, u32>::new();
+    let mut batch_vertices = Vec::new();
+    let mut batch_indices = Vec::new();
+    for tri in indices.chunks_exact(3) {
+        // Count distinct new vertices, including degenerate triangles safely.
+        let mut missing = 0;
+        for (i, &index) in tri.iter().enumerate() {
+            if !remap.contains_key(&index) && !tri[..i].contains(&index) {
+                missing += 1;
+            }
+        }
+        if batch_indices.len() + 3 > max_indices || batch_vertices.len() + missing > max_vertices {
+            emit(&batch_vertices, &batch_indices);
+            batch_vertices.clear();
+            batch_indices.clear();
+            remap.clear();
+        }
+        for &index in tri {
+            let local = if let Some(&local) = remap.get(&index) {
+                local
+            } else {
+                let vertex = vertices.get(index as usize)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid mesh index {index}"))?;
+                let local = batch_vertices.len() as u32;
+                batch_vertices.push(*vertex);
+                remap.insert(index, local);
+                local
+            };
+            batch_indices.push(local);
+        }
+    }
+    if !batch_indices.is_empty() { emit(&batch_vertices, &batch_indices); }
+    Ok(())
+}
+
 struct GpuMesh {
     v: w::Buffer,
     i: w::Buffer,
     count: u32,
     material: usize,
+    source_mesh: usize,
     center: Vec3,
 }
 struct GpuMaterial {
@@ -343,18 +408,11 @@ impl Gpu {
     pub fn size(&self) -> [u32; 2] {
         self.target.as_ref().map(|t| t.size).unwrap_or([0, 0])
     }
+    pub fn draw_batches(&self) -> usize { self.meshes.len() }
     pub fn upload(&mut self, model: &Model) -> anyhow::Result<()> {
         let d = &self.rs.device;
         let q = &self.rs.queue;
         let limits = d.limits();
-        for m in &model.meshes {
-            if (m.vertices.len() as u64) * std::mem::size_of::<Vertex>() as u64 > limits.max_buffer_size
-                || m.indices.len() as u64 * 4 > limits.max_buffer_size
-                || m.indices.len() > u32::MAX as usize
-            {
-                anyhow::bail!("Mesh exceeds GPU buffer limit")
-            }
-        }
         let mut bytes = 0u64;
         let mut materials = Vec::new();
         let mut textures: HashMap<usize, w::TextureView> = HashMap::new();
@@ -458,31 +516,37 @@ impl Gpu {
             materials.push(GpuMaterial { bind, alpha: mat.alpha });
         }
         let mut meshes = Vec::new();
-        for m in &model.meshes {
-            let v = d.create_buffer_init(&w::util::BufferInitDescriptor {
-                label: Some(&m.name),
-                contents: bytemuck::cast_slice(&m.vertices),
-                usage: w::BufferUsages::VERTEX,
-            });
-            let i = d.create_buffer_init(&w::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(&m.indices),
-                usage: w::BufferUsages::INDEX,
-            });
-            bytes += v.size() + i.size();
+        for (source_mesh, m) in model.meshes.iter().enumerate() {
             let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
             for vert in &m.vertices {
                 let p = Vec3::from(vert.p);
                 lo = lo.min(p);
                 hi = hi.max(p);
             }
-            meshes.push(GpuMesh {
-                v,
-                i,
-                count: m.indices.len() as u32,
-                material: m.material,
-                center: (lo + hi) * 0.5,
-            });
+            // Every batch of the original mesh uses the same sorting center,
+            // material and visibility flag. Stable alpha sorting retains order.
+            let center = (lo + hi) * 0.5;
+            for_each_mesh_batch(&m.vertices, &m.indices, limits.max_buffer_size, |vertices, indices| {
+                let v = d.create_buffer_init(&w::util::BufferInitDescriptor {
+                    label: Some(&m.name),
+                    contents: bytemuck::cast_slice(vertices),
+                    usage: w::BufferUsages::VERTEX,
+                });
+                let i = d.create_buffer_init(&w::util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytemuck::cast_slice(indices),
+                    usage: w::BufferUsages::INDEX,
+                });
+                bytes += v.size() + i.size();
+                meshes.push(GpuMesh {
+                    v,
+                    i,
+                    count: indices.len() as u32,
+                    material: m.material,
+                    source_mesh,
+                    center,
+                });
+            })?;
         }
         self.meshes = meshes;
         self.materials = materials;
@@ -537,7 +601,7 @@ impl Gpu {
         let mut transparent = Vec::new();
         let eye = cam.eye();
         for (i, m) in self.meshes.iter().enumerate() {
-            if !visible.get(i).copied().unwrap_or(true) {
+            if !visible.get(m.source_mesh).copied().unwrap_or(true) {
                 continue;
             }
             let mat = &self.materials[m.material];
@@ -777,5 +841,69 @@ mod camera_tests {
             let u = cam.uniform(16.0 / 9.0, 0, 1.0);
             assert!(u.vp.iter().flatten().all(|v| v.is_finite()));
         }
+    }
+}
+
+#[cfg(test)]
+mod mesh_batch_tests {
+    use super::*;
+
+    fn vertices(n: usize) -> Vec<Vertex> {
+        (0..n).map(|i| Vertex {
+            p: [i as f32, 0., 0.], n: [0., 1., 0.],
+            uv: [i as f32 * 0.1, 0.5], color: [0.2, 0.4, 0.6, 1.],
+        }).collect()
+    }
+
+    #[test]
+    fn ordinary_mesh_keeps_original_buffers() {
+        let v = vertices(5);
+        let i = [0, 1, 2, 2, 3, 4];
+        let mut calls = 0;
+        for_each_mesh_batch(&v, &i, 1024, |bv, bi| {
+            calls += 1;
+            assert_eq!(bv.as_ptr(), v.as_ptr());
+            assert_eq!(bi.as_ptr(), i.as_ptr());
+        }).unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    fn assert_split(v: &[Vertex], i: &[u32], limit: u64) {
+        let mut rebuilt = Vec::<u32>::new();
+        let mut calls = 0;
+        for_each_mesh_batch(v, i, limit, |bv, bi| {
+            calls += 1;
+            assert!(!bv.is_empty() && !bi.is_empty());
+            assert!(std::mem::size_of_val(bv) as u64 <= limit);
+            assert!(std::mem::size_of_val(bi) as u64 <= limit);
+            assert_eq!(bi.len() % 3, 0);
+            for &j in bi {
+                let vert = &bv[j as usize];
+                let original = vert.p[0] as u32;
+                assert_eq!(bytemuck::bytes_of(vert), bytemuck::bytes_of(&v[original as usize]));
+                rebuilt.push(original);
+            }
+        }).unwrap();
+        assert!(calls > 1);
+        assert_eq!(rebuilt.as_slice(), i);
+    }
+
+    #[test]
+    fn vertex_limit_preserves_triangles_and_attributes() {
+        let v = vertices(8);
+        assert_split(&v, &[0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 6, 7], 4 * 48);
+    }
+
+    #[test]
+    fn index_limit_preserves_repeated_triangles() {
+        let v = vertices(3);
+        let i = [0, 1, 2].repeat(20);
+        assert_split(&v, &i, 3 * 48);
+    }
+
+    #[test]
+    fn split_rejects_invalid_index() {
+        let v = vertices(5);
+        assert!(for_each_mesh_batch(&v, &[0, 1, 99], 3 * 48, |_, _| {}).is_err());
     }
 }

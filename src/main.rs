@@ -78,12 +78,21 @@ fn settings_path() -> PathBuf {
     exe_dir().join("settings.toml")
 }
 
+// A multiplier above 1 can make a MASK material effectively invisible (e.g.
+// a conventional 0.5 cutoff multiplied by 2 requires fully opaque texels).
+// Preserve lower custom thresholds, but migrate unsafe older values to 1.
+fn safe_alpha_multiplier(value: f32) -> f32 {
+    if !value.is_finite() { 1.0 } else { value.clamp(0.0, 1.0) }
+}
+
 fn load_settings() -> ViewerSettings {
     let path = settings_path();
-    match fs::read_to_string(&path) {
+    let mut settings: ViewerSettings = match fs::read_to_string(&path) {
         Ok(text) => toml::from_str(&text).unwrap_or_default(),
         Err(_) => ViewerSettings::default(),
-    }
+    };
+    settings.cutoff = safe_alpha_multiplier(settings.cutoff);
+    settings
 }
 
 fn save_settings_file(settings: &ViewerSettings) -> anyhow::Result<()> {
@@ -565,6 +574,10 @@ impl eframe::App for Viewer {
                 ui.label(format!("Triangles: {}", self.triangles));
                 ui.label(format!("Vertices: {}", self.vertices));
                 ui.label(format!("Draw meshes: {}", self.names.len()));
+                let batches = self.gpu.draw_batches();
+                if batches != self.names.len() {
+                    ui.small(format!("GPU draw batches: {batches}"));
+                }
                 ui.label(format!(
                     "Size: {:.3} x {:.3} x {:.3} ({})",
                     self.dimensions[0], self.dimensions[1], self.dimensions[2], if self.metric_model {"mm, Y-up"} else {"source units"}
@@ -621,11 +634,17 @@ impl eframe::App for Viewer {
                     }
                     if ui
                         .add(
-                            egui::Slider::new(&mut self.cutoff, 0.0..=2.0)
+                            egui::Slider::new(&mut self.cutoff, 0.0..=1.0)
                                 .text("Alpha cutoff multiplier"),
                         )
+                        .on_hover_text("1.0 uses the original material alpha cutoff. Lower values retain more of the texture mask.")
                         .changed()
                     {
+                        self.mark_settings_dirty();
+                        self.dirty = true;
+                    }
+                    if self.cutoff != 1.0 && ui.small_button("Reset alpha cutoff").clicked() {
+                        self.cutoff = 1.0;
                         self.mark_settings_dirty();
                         self.dirty = true;
                     }
@@ -850,6 +869,14 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn unsafe_alpha_multiplier_is_migrated() {
+        assert_eq!(safe_alpha_multiplier(2.0), 1.0);
+        assert_eq!(safe_alpha_multiplier(1.0), 1.0);
+        assert_eq!(safe_alpha_multiplier(0.75), 0.75);
+        assert_eq!(safe_alpha_multiplier(f32::NAN), 1.0);
+    }
 
     #[test]
     fn older_settings_keep_preferences_and_default_to_transparent_capture() {

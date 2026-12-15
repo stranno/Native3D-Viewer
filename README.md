@@ -1,8 +1,16 @@
-# Native3D Viewer — Phase 2 (v0.4.0 experimental)
+# Native3D Viewer — Phase 2 (v0.4.1 experimental)
 
 Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
 
 **Status: source prototype, not compiled or executed by the authoring environment.** No binary, performance result or confirmed format compatibility is claimed. Rust/Cargo and dependency downloads were unavailable here. CI and local builds are provided for validation. The included test cases have not run. No Cargo.lock was generated; commit it after the first successful build to lock transitive dependencies.
+
+
+## v0.4.1 — Alpha cutoff and large meshes
+
+- The alpha cutoff multiplier now ranges from 0 to 1. The default 1 uses the original material cutoff. Older settings above 1 are automatically clamped to 1 when loaded; a reset button restores the material default. An old multiplier of 2 could discard nearly every filtered texel of an alpha-masked texture (a 0.5 material cutoff becomes 1). This affects legacy textured OBJ/GLB assets even though the importer and shader did not change in v0.4.0.
+- Meshes exceeding the per-buffer GPU limit are uploaded in indexed batches. Each batch fits the device limit and is capped at 64 MiB per vertex or index buffer when splitting is necessary. Triangle order, position, normal, UV, vertex color and material are retained; all batches share the source mesh's visibility and transparency sort center. Normal meshes retain the original one-draw upload path. The GPU draw-batch count is shown when different from the source mesh count.
+- This removes the previous rejection based on the size of one mesh buffer, not the total available GPU/system memory limit. Oversized projects can still exhaust memory or hit importer-specific safety limits. The benchmark, shaders, CAD tessellation, 3MF painting and PNG capture resolution are unchanged.
+- Unit tests cover forced vertex/index-buffer splits, original attribute and triangle preservation, the unsplit path and legacy alpha preferences. Tests still require execution by CI or a local Rust toolchain.
 
 
 ## New in v0.3.2
