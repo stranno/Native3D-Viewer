@@ -63,12 +63,47 @@ struct CameraUniform {
     vp: [[f32; 4]; 4],
     eye: [f32; 4],
     options: [f32; 4],
+    relief: [f32; 4],
+    relief_half: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MaterialUniform {
     color: [f32; 4],
     params: [f32; 4],
+}
+/// A directional inspection light in camera coordinates. Azimuth 0 is
+/// screen-right, 90 screen-up; elevation is measured from the image plane.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ReliefLight {
+    pub azimuth: f32,
+    pub elevation: f32,
+    pub ambient: f32,
+}
+impl Default for ReliefLight {
+    fn default() -> Self { Self { azimuth: 135.0, elevation: 25.0, ambient: 0.18 } }
+}
+impl ReliefLight {
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        Self {
+            azimuth: finite(self.azimuth, d.azimuth).clamp(0.0, 360.0),
+            elevation: finite(self.elevation, d.elevation).clamp(5.0, 75.0),
+            ambient: finite(self.ambient, d.ambient).clamp(0.05, 0.65),
+        }
+    }
+    fn directions(self, cam: &Camera) -> (Vec3, Vec3) {
+        let f = cam.direction().normalize();
+        let r = Vec3::Y.cross(f).normalize();
+        let u = f.cross(r);
+        let (sa, ca) = self.azimuth.to_radians().sin_cos();
+        let (se, ce) = self.elevation.to_radians().sin_cos();
+        let light = ((r * ca + u * sa) * ce + f * se).normalize();
+        let half = (light + f).normalize();
+        (light, half)
+    }
 }
 #[derive(Clone, Copy)]
 pub struct Camera {
@@ -186,6 +221,8 @@ impl Camera {
             vp: (proj * view).to_cols_array_2d(),
             eye: eye.extend(1.).to_array(),
             options: [mode as f32, cutoff, 0., 0.],
+            relief: [0.; 4],
+            relief_half: [0.; 4],
         }
     }
 }
@@ -287,6 +324,7 @@ pub struct Gpu {
     packed_3mf: bool,
     opaque_packed: w::RenderPipeline,
     pub spatial_culling: bool,
+    pub relief: ReliefLight,
     blend: w::RenderPipeline,
     samplers: [w::Sampler; 2],
     meshes: Vec<GpuMesh>,
@@ -447,6 +485,7 @@ impl Gpu {
             opaque_3mf,
             compact_3mf: false,
             packed_3mf: false, opaque_packed, spatial_culling:false,
+            relief: ReliefLight::default(),
             blend,
             samplers,
             meshes: vec![],
@@ -700,7 +739,15 @@ impl Gpu {
     ) {
         let q = &self.rs.queue;
         let [_, _, vw, vh] = viewport.unwrap_or([0, 0, size[0], size[1]]);
-        let u = cam.uniform(vw as f32 / vh as f32, mode, cutoff);
+        let mut u = cam.uniform(vw as f32 / vh as f32, mode, cutoff);
+        // Both preview and PNG capture call draw_scene. Only Relief needs
+        // these additional directions; all previous modes keep their lighting.
+        if mode == 5 {
+            let relief = self.relief.sanitized();
+            let (light, half) = relief.directions(cam);
+            u.relief = light.extend(relief.ambient).to_array();
+            u.relief_half = half.extend(0.0).to_array();
+        }
         q.write_buffer(&self.camera, 0, bytemuck::bytes_of(&u));
         let mut p = enc.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("model pass"),
@@ -934,6 +981,36 @@ impl Gpu {
 mod camera_tests {
     use super::*;
 
+    #[test]
+    fn relief_uniform_layout_and_camera_relative_direction() {
+        assert_eq!(std::mem::size_of::<CameraUniform>(), 128);
+        for ortho in [false, true] {
+            for yaw in [-2.0, 0.0, 1.4] {
+                for pitch in [-1.5, 0.0, 1.5] {
+                    let mut cam = Camera { yaw, pitch, ortho, ..Default::default() };
+                    let f = cam.direction().normalize();
+                    let r = Vec3::Y.cross(f).normalize();
+                    let u = f.cross(r);
+                    let light = ReliefLight::default();
+                    let (l, h) = light.directions(&cam);
+                    assert!((l.length() - 1.0).abs() < 1e-5);
+                    assert!((h.length() - 1.0).abs() < 1e-5);
+                    assert!((l.dot(f) - 25_f32.to_radians().sin()).abs() < 1e-5);
+                    assert!(l.dot(r) < 0.0 && l.dot(u) > 0.0);
+                    cam.zoom(500.0, false);
+                    cam.pan(100.0, -50.0, 800.0);
+                    let (moved, _) = light.directions(&cam);
+                    assert!((moved - l).length() < 1e-5);
+                }
+            }
+        }
+    }
+    #[test]
+    fn relief_settings_sanitize_non_finite_values() {
+        let defaults = ReliefLight::default();
+        assert_eq!(ReliefLight { azimuth: f32::NAN, elevation: f32::INFINITY, ambient: f32::NAN }.sanitized(), defaults);
+        assert_eq!(ReliefLight { azimuth: -10.0, elevation: 0.0, ambient: 2.0 }.sanitized(), ReliefLight { azimuth: 0.0, elevation: 5.0, ambient: 0.65 });
+    }
     #[test]
     fn safe_zoom_keeps_eye_fixed_and_reaches_close_details() {
         let mut cam = Camera::default();

@@ -1,4 +1,4 @@
-# Native3D Viewer — Phase 2 (v0.4.2 experimental)
+# Native3D Viewer — Phase 2 (v0.4.5 experimental)
 
 Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
 
@@ -140,3 +140,11 @@ References for format behavior (no upstream slicer source files included):
 - Model and profile descriptions are presented as native text with paragraph spacing, numbered/bulleted lists, line breaks and decoded HTML entities, including numeric Unicode references and extra escaping. This is a safe text presentation, not an HTML browser: CSS, inline images, scripts and arbitrary web content are not executed or loaded. Font glyph coverage depends on egui fonts.
 - A project title opens the default browser only on click when a stored HTTP(S) source URL or recognizable MakerWorld numeric/DSM ID is available. Opaque cloud identifiers that would need a server lookup are not resolved automatically; projects without a known URL keep a plain title. No WebView or background network lookup.
 - Added `html-escape` 0.2.13 (MIT) for Unicode/HTML entity decoding and `examples/project_gallery.3mf`, a synthetic fixture with 3 model pictures, 2 profile pictures, generated previews, double-escaped HTML and a dummy explicit URL. Added unit tests for gallery filtering, entity decoding, links, fitting and settings. Windows compilation and visual behavior still require CI/real-device validation.
+
+## v0.4.5 — Directional relief inspection
+
+- New **Relief** shading mode keeps original textures, material/vertex colors and alpha, including packed 20-byte 3MF vertices. The existing Lit, Unlit, Solid, Normals and UV checker modes keep their original formulas and indices.
+- Camera-relative directional light: azimuth 0° right, 90° up, 180° left, 270° down; elevation 5–75° above the image plane. Low elevation emphasizes changes in surface orientation. Ambient fill adjusts contrast without tinting the material. Defaults: upper-left (135°), elevation 25°, ambient 0.18. A small neutral sheen can reveal dark surface details; this is not physical material simulation.
+- Controls appear only in Relief and update the viewport immediately, without reimporting. Light parameters persist in the existing portable settings.toml and apply equally to perspective, orthographic and internal PNG capture. Older settings retain their existing render mode and get the new light defaults.
+- This is directional surface shading, not actual cast shadows, ambient occlusion, PBR, or artificial displacement. It cannot reveal relief absent from mesh geometry/normals. No new dependencies, framebuffer, depth pass or mesh format changes. The additional fragment branch and uniform layout still need GPU validation and profiling. Benchmarks in Relief include light parameters in CSV comments.
+- Unit tests cover settings roundtrip, camera-relative directions and uniform layout. Rust compilation and visual testing remain pending.

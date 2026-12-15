@@ -9,7 +9,7 @@ mod project_ui;
 mod project_content;
 
 use eframe::egui;
-use gpu::{Camera, Gpu};
+use gpu::{Camera, Gpu, ReliefLight};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -52,6 +52,7 @@ struct ViewerSettings {
     optimize_meshes: bool,
     spatial_culling: bool,
     packed_3mf: bool,
+    relief: ReliefLight,
 }
 
 impl Default for ViewerSettings {
@@ -71,6 +72,7 @@ impl Default for ViewerSettings {
             optimize_meshes: false,
             spatial_culling: false,
             packed_3mf: true,
+            relief: ReliefLight::default(),
         }
     }
 }
@@ -101,6 +103,8 @@ fn load_settings() -> ViewerSettings {
         Err(_) => ViewerSettings::default(),
     };
     settings.cutoff = safe_alpha_multiplier(settings.cutoff);
+    settings.relief = settings.relief.sanitized();
+    if settings.mode > 5 { settings.mode = 0; }
     settings
 }
 
@@ -205,6 +209,7 @@ impl Viewer {
             optimized_mesh_count: 0,
         };
         v.gpu.spatial_culling=v.settings.spatial_culling;
+        v.gpu.relief=v.settings.relief;
         if let Some(path) = initial {
             v.open(path, &cc.egui_ctx)
         } else {
@@ -389,6 +394,12 @@ impl Viewer {
             self.gpu.vertex_stride(), self.gpu.draw_batches(), self.gpu.spatial_batches(), self.optimized_mesh_count, self.gpu.spatial_culling, self.cam.ortho,
             summary
         );
+        if self.mode == 5 {
+            let relief = self.gpu.relief;
+            if let Some(header) = csv.find("frame,interval_ms,cpu_submit_ms\n") {
+                csv.insert_str(header, &format!("# relief_azimuth: {:.1}\n# relief_elevation: {:.1}\n# relief_ambient: {:.3}\n", relief.azimuth, relief.elevation, relief.ambient));
+            }
+        }
         for (i, (dt, cpu)) in b.samples.iter().enumerate() {
             csv.push_str(&format!("{},{:.4},{:.4}\n", i + 1, dt, cpu));
         }
@@ -543,6 +554,7 @@ impl eframe::App for Viewer {
                             "Solid",
                             "Normals",
                             "UV checker",
+                            "Relief",
                         ][self.mode as usize])
                         .show_ui(ui, |ui| {
                             for (i, n) in [
@@ -551,6 +563,7 @@ impl eframe::App for Viewer {
                                 "Solid",
                                 "Normals",
                                 "UV checker",
+                                "Relief",
                             ]
                             .iter()
                             .enumerate()
@@ -661,6 +674,30 @@ impl eframe::App for Viewer {
                         self.cutoff = 1.0;
                         self.mark_settings_dirty();
                         self.dirty = true;
+                    }
+                    if self.mode == 5 {
+                        ui.separator();
+                        ui.label("Relief lighting");
+                        let mut changed = false;
+                        changed |= ui.add(egui::Slider::new(&mut self.settings.relief.azimuth, 0.0..=360.0)
+                            .step_by(1.0).suffix("°").text("Direction"))
+                            .on_hover_text("0: right, 90: top, 180: left, 270: bottom. Relative to the camera.").changed();
+                        changed |= ui.add(egui::Slider::new(&mut self.settings.relief.elevation, 5.0..=75.0)
+                            .step_by(1.0).suffix("°").text("Elevation"))
+                            .on_hover_text("Lower values give more grazing light and emphasize shallow details.").changed();
+                        changed |= ui.add(egui::Slider::new(&mut self.settings.relief.ambient, 0.05..=0.65)
+                            .step_by(0.01).text("Ambient fill"))
+                            .on_hover_text("Lower values increase contrast; higher values soften the shaded areas.").changed();
+                        if ui.small_button("Reset relief light").clicked() {
+                            self.settings.relief = ReliefLight::default();
+                            changed = true;
+                        }
+                        if changed {
+                            self.gpu.relief = self.settings.relief;
+                            self.mark_settings_dirty();
+                            self.dirty = true;
+                        }
+                        ui.small("Directional surface shading; no cast shadows.");
                     }
                     ui.collapsing("Performance", |ui| {
                         if ui.checkbox(&mut self.settings.optimize_meshes, "Optimize large opaque meshes").on_hover_text("Spatial grouping and vertex-cache optimization; applies on open/reload.").changed(){self.mark_settings_dirty();}
@@ -931,5 +968,14 @@ spin = false
         assert!(roundtrip.transparent_capture);
         assert!(!settings.dolly_zoom && !roundtrip.dolly_zoom);
         assert!(!roundtrip.optimize_meshes && !roundtrip.spatial_culling && roundtrip.packed_3mf);
+        assert_eq!(roundtrip.relief, ReliefLight::default());
+    }
+
+    #[test]
+    fn relief_preferences_roundtrip() {
+        let settings = ViewerSettings { mode: 5, relief: ReliefLight { azimuth: 270.0, elevation: 12.0, ambient: 0.34 }, ..Default::default() };
+        let restored: ViewerSettings = toml::from_str(&toml::to_string_pretty(&settings).unwrap()).unwrap();
+        assert_eq!(restored.mode, 5);
+        assert_eq!(restored.relief, settings.relief);
     }
 }

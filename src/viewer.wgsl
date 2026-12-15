@@ -1,4 +1,4 @@
-struct Camera { view_proj: mat4x4<f32>, eye: vec4<f32>, options: vec4<f32>, }
+struct Camera { view_proj: mat4x4<f32>, eye: vec4<f32>, options: vec4<f32>, relief: vec4<f32>, relief_half: vec4<f32>, }
 struct Material { color: vec4<f32>, params: vec4<f32>, }
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var tex: texture_2d<f32>;
@@ -41,6 +41,18 @@ fn srgb(c:vec3<f32>)->vec3<f32> { let x=max(c,vec3(0.0)); return select(12.92*x,
     if alpha_mode==1u && base.a<camera.options.y*material.params.y {discard;}
     if alpha_mode==2u {a=base.a; if a<0.003 {discard;}}
     let n=normalize(v.n+vec3(0.0000001)); let normal=select(-n,n,front);
+    // Grazing directional inspection light. Keep the original material,
+    // texture, vertex colors and alpha. No depth pass or screen-space sampling.
+    if mode==5u {
+        let facing=max(dot(normal,camera.relief.xyz),0.0);
+        let ambient=camera.relief.w;
+        let shade=ambient+(1.0-ambient)*min(1.0,1.35*facing);
+        // Very restrained neutral sheen: even a black pigment can reveal
+        // its surface orientation. Not a PBR material or a cast shadow.
+        let sheen=0.035*pow(max(dot(normal,camera.relief_half.xyz),0.0),8.0)*facing;
+        let rgb=base.rgb*shade+vec3(sheen);
+        return vec4(clamp(srgb(rgb),vec3(0.0),vec3(1.0)),a);
+    }
     let l=normalize(camera.eye.xyz-v.p+vec3(0.5,0.9,0.1));
     let diffuse=0.34+0.66*max(dot(normal,l),0.0);
     var rgb=base.rgb*diffuse;
