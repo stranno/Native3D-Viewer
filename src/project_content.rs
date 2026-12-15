@@ -38,13 +38,22 @@ pub fn model_url(data:&BTreeMap<String,String>)->Option<String>{
     // usable DesignModelId or model_id.
     let keys=["DesignId","DesignModelId","model_id"];
     let from_makerworld=metadata(data,"Origin").is_some_and(|s|s.to_ascii_lowercase().contains("makerworld"));
-    let id=keys.iter().find_map(|key|metadata(data,key).and_then(dsm_id))
+    let id=keys.iter().chain(["DesignerId"].iter()).find_map(|key|metadata(data,key).and_then(dsm_id))
         .or_else(||["DesignerCover","ProfileCover","Description","ProfileDescription"].iter().find_map(|key|metadata(data,key).and_then(cover_dsm_id)))
         .or_else(||if from_makerworld {keys.iter().find_map(|key|metadata(data,key).and_then(numeric_id))}else{None});
     id.map(|id|{
         let cn=["Region","DesignRegion"].iter().any(|key|metadata(data,key).is_some_and(|s|s.trim().eq_ignore_ascii_case("CN")));
         format!("https://{}/models/{id}",if cn{"makerworld.com.cn"}else{"makerworld.com/en"})
     })
+}
+
+/// Explicit user-initiated fallback, not a resolved source URL.
+pub fn makerworld_search_url(title:&str)->Option<String>{
+    let title=decode(title);let title=title.trim();
+    if title.is_empty()||title.len()>2048{return None}
+    let mut encoded=String::new();
+    for b in title.bytes(){if b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b'~'){encoded.push(b as char);}else{use std::fmt::Write;let _=write!(encoded,"%{b:02X}");}}
+    Some(format!("https://makerworld.com/en/search/models?keyword={encoded}"))
 }
 
 /// The two author-picture directories are distinct from the generated plate,
@@ -141,6 +150,11 @@ pub fn description(raw:&str)->String{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn search_fallback_encodes_title_without_inventing_model_id(){
+        assert_eq!(makerworld_search_url("Fish &amp; café").as_deref(),Some("https://makerworld.com/en/search/models?keyword=Fish%20%26%20caf%C3%A9"));
+        assert!(makerworld_search_url(" ").is_none());
+        let mut m=BTreeMap::new();m.insert("DesignerId".into(),"opaque-cloud-id".into());assert!(model_url(&m).is_none());
+    }
     #[test]fn html_paragraphs_and_entities(){assert_eq!(description("&lt;p&gt;Fish &amp;amp; chips &amp;#x1F41F;&lt;/p&gt;&lt;ol&gt;&lt;li&gt;First&lt;/li&gt;&lt;li&gt;Second&lt;/li&gt;&lt;/ol&gt;&lt;p&gt;A&lt;br&gt;B&lt;/p&gt;"),"Fish & chips 🐟\n\n1. First\n2. Second\n\nA\nB");assert_eq!(description("First\nSecond &amp; third"),"First\nSecond & third");}
     #[test]fn paragraph_wrapped_list_items(){assert_eq!(description("<ol><li><p>First</p></li><li><p>Second</p></li></ol>"),"1. First\n2. Second");}
     #[test]fn html_ignores_scripts(){assert_eq!(description("<p>A</p><script>window.alert(1)</script><p>B</p>"),"A\n\nB");}

@@ -32,20 +32,22 @@ pub struct Project {
     pub decoded_faces: usize,
     pub indexed_vertices: usize,
     pub degenerate_faces: usize,
+    pub model_xml_bytes: u64,
+    pub model_xml_ms: f64,
 }
 #[derive(Clone)]
 pub struct Filament { pub color:Option<[u8;4]>, pub kind:String, pub profile:String }
-#[derive(Clone)]
+#[derive(Clone,Debug,PartialEq)]
 struct Reference { path:String, id:u32, matrix:Mat4 }
+#[derive(Debug,PartialEq)]
 struct Face { v:[usize;3], pid:Option<u32>, prop:[Option<usize>;3], paint:Option<String> }
+#[derive(Debug,PartialEq)]
 struct Object { name:String, pid:Option<u32>, pindex:Option<usize>, positions:Vec<Vec3>, faces:Vec<Face>, components:Vec<Reference> }
+#[derive(Debug,PartialEq)]
 struct Part { unit:f32, objects:HashMap<u32,Object>, colors:HashMap<u32,Vec<Color>>, build:Vec<Reference>, metadata:BTreeMap<String,String> }
 #[derive(Default)]
 struct Assignments { objects:HashMap<u32,(String,Option<usize>)>, parts:HashMap<(u32,u32),(String,Option<usize>)>, non_model:HashSet<(u32,u32)> }
 fn tag(n:Node<'_,'_>, name:&str)->bool { n.is_element() && n.tag_name().name()==name }
-fn child<'a,'b>(n:Node<'a,'b>, name:&str)->Option<Node<'a,'b>> { n.children().find(|&x|tag(x,name)) }
-fn attr_local<'a,'b>(n:Node<'a,'b>, name:&str)->Option<&'a str> { n.attributes().find(|a|a.name()==name).map(|a|a.value()) }
-fn req<T:std::str::FromStr>(n:Node<'_,'_>, k:&str)->Result<T> { n.attribute(k).and_then(|v|v.parse().ok()).ok_or_else(||anyhow!("Invalid 3MF {} attribute {k}",n.tag_name().name())) }
 fn opt<T:std::str::FromStr>(n:Node<'_,'_>, k:&str)->Option<T> { n.attribute(k).and_then(|v|v.parse().ok()) }
 fn hex_color(s:&str)->Option<Color> {
     let s=s.strip_prefix('#')?;
@@ -92,45 +94,161 @@ fn matrix(value:Option<&str>, unit:f32)->Result<Mat4> {
     if a.len()!=12 || a.iter().any(|x|!x.is_finite()) {bail!("Invalid 3MF transform");}
     Ok(Mat4::from_cols(Vec4::new(a[0],a[1],a[2],0.),Vec4::new(a[3],a[4],a[5],0.),Vec4::new(a[6],a[7],a[8],0.),Vec4::new(a[9]*unit,a[10]*unit,a[11]*unit,1.)))
 }
-fn reference(n:Node<'_,'_>, path:&str, unit:f32)->Result<Reference> {
-    Ok(Reference{path:match attr_local(n,"path"){Some(p)=>package_path(path,p)?,None=>path.to_owned()},id:req(n,"objectid")?,matrix:matrix(n.attribute("transform"),unit)?})
-}
-fn parse_part(data:&[u8], path:&str)->Result<Part> {
-    let xml=Document::parse(std::str::from_utf8(data)?)?;
-    let root=xml.root_element();
-    if !tag(root,"model") {bail!("Not a 3MF model document: {path}");}
-    let unit=match root.attribute("unit").unwrap_or("millimeter") {"micron"=>0.001,"millimeter"=>1.,"centimeter"=>10.,"inch"=>25.4,"foot"=>304.8,"meter"=>1000.,s=>bail!("Unknown 3MF unit {s}")};
-    let mut part=Part{unit,objects:HashMap::new(),colors:HashMap::new(),build:vec![],metadata:BTreeMap::new()};
-    for n in root.children().filter(|&n|tag(n,"metadata")) {if let Some(name)=n.attribute("name"){part.metadata.insert(name.to_owned(),n.text().unwrap_or("").to_owned());}}
-    if let Some(res)=child(root,"resources") {for n in res.children().filter(|x|x.is_element()) {
-        match n.tag_name().name() {
-            "basematerials"|"colorgroup"=>{
-                let mut colors=Vec::new();
-                for c in n.children().filter(|&c|tag(c,"base")||tag(c,"color")) { colors.push(c.attribute("displaycolor").or_else(||c.attribute("color")).and_then(hex_color).unwrap_or(NEUTRAL)); }
-                part.colors.insert(req(n,"id")?,colors);
-            },
-            "object"=>{
-                let id=req(n,"id")?;
-                let mut obj=Object{name:n.attribute("name").unwrap_or("").into(),pid:opt(n,"pid"),pindex:opt(n,"pindex"),positions:vec![],faces:vec![],components:vec![]};
-                if let Some(mesh)=child(n,"mesh") {
-                    if let Some(vs)=child(mesh,"vertices") {for v in vs.children().filter(|&v|tag(v,"vertex")) {
-                        let p=Vec3::new(req(v,"x")?,req(v,"y")?,req(v,"z")?)*unit;
-                        if !p.is_finite(){bail!("Invalid 3MF vertex");} obj.positions.push(p);
-                    }}
-                    if let Some(ts)=child(mesh,"triangles") {for t in ts.children().filter(|&t|tag(t,"triangle")) {
-                        let v:[usize;3]=[req(t,"v1")?,req(t,"v2")?,req(t,"v3")?];
-                        if v.iter().any(|&i|i>=obj.positions.len()){bail!("3MF triangle index out of bounds");}
-                        if obj.faces.len()>=MAX_TRIANGLES {bail!("3MF mesh exceeds triangle limit");}
-                        obj.faces.push(Face{v,pid:opt(t,"pid"),prop:[opt(t,"p1"),opt(t,"p2"),opt(t,"p3")],paint:attr_local(t,"paint_color").or_else(||attr_local(t,"mmu_segmentation")).filter(|s|!s.is_empty()).map(str::to_owned)});
-                    }}
-                }
-                if let Some(cs)=child(n,"components") {for c in cs.children().filter(|&c|tag(c,"component")) {obj.components.push(reference(c,path,unit)?);}}
-                if part.objects.insert(id,obj).is_some(){bail!("Duplicate 3MF object id {id}");}
-            },_=>{}
+// The model XML is consumed directly from the ZIP entry. Only the compact
+// geometry structures survive parsing; metadata XML still uses roxmltree.
+use quick_xml::{Reader, events::{BytesStart, Event}, encoding::Decoder};
+use std::io::{BufRead, BufReader};
+use std::borrow::Cow;
+
+fn xml_attr<'a>(e:&'a BytesStart<'_>, key:&[u8], local:bool, decoder:Decoder)->Result<Option<Cow<'a,str>>> {
+    for a in e.attributes() {
+        let a=a?;
+        let name=a.key.as_ref();
+        let name=if local {name.rsplit(|&b|b==b':').next().unwrap_or(name)}else{name};
+        if name==key {
+            // Return owned text: the attribute's Cow may itself own bytes.
+            return Ok(Some(Cow::Owned(a.decode_and_unescape_value(decoder)?.into_owned())));
         }
-    }}
-    if let Some(build)=child(root,"build") {for n in build.children().filter(|&n|tag(n,"item")) {part.build.push(reference(n,path,unit)?);}}
-    Ok(part)
+    }
+    Ok(None)
+}
+fn xml_req<T:std::str::FromStr>(e:&BytesStart<'_>,key:&[u8],d:Decoder)->Result<T>{
+    xml_attr(e,key,false,d)?.and_then(|v|v.parse().ok()).with_context(||format!("Invalid 3MF attribute {}",String::from_utf8_lossy(key)))
+}
+fn xml_opt<T:std::str::FromStr>(e:&BytesStart<'_>,key:&[u8],d:Decoder)->Result<Option<T>>{
+    Ok(xml_attr(e,key,false,d)?.and_then(|v|v.parse().ok()))
+}
+fn stream_ref(e:&BytesStart<'_>,path:&str,unit:f32,d:Decoder)->Result<Reference>{
+    Ok(Reference{path:match xml_attr(e,b"path",true,d)?{Some(p)=>package_path(path,&p)?,None=>path.to_owned()},id:xml_req(e,b"objectid",d)?,matrix:matrix(xml_attr(e,b"transform",false,d)?.as_deref(),unit)?})
+}
+// Numeric geometry is read in a single attribute pass without allocating
+// strings for ordinary coordinates or indices.
+fn stream_vertex(e:&BytesStart<'_>,unit:f32,d:Decoder)->Result<Vec3>{
+    let mut xyz=[None;3];
+    for a in e.attributes(){let a=a?;let i=match a.key.as_ref(){b"x"=>0,b"y"=>1,b"z"=>2,_=>continue};
+        xyz[i]=a.decode_and_unescape_value(d)?.parse::<f32>().ok();}
+    let [Some(x),Some(y),Some(z)]=xyz else{bail!("Invalid 3MF vertex coordinates")};
+    let p=Vec3::new(x,y,z)*unit;if !p.is_finite(){bail!("Invalid 3MF vertex")}Ok(p)
+}
+fn stream_face(e:&BytesStart<'_>,d:Decoder)->Result<Face>{
+    let mut v=[None;3];let mut pid=None;let mut prop=[None;3];let mut paint=None;let mut mmu=None;
+    for a in e.attributes(){let a=a?;let key=a.key.as_ref();
+        match key {
+            b"v1"|b"v2"|b"v3"=>v[(key[1]-b'1') as usize]=a.decode_and_unescape_value(d)?.parse::<usize>().ok(),
+            b"pid"=>pid=a.decode_and_unescape_value(d)?.parse::<u32>().ok(),
+            b"p1"|b"p2"|b"p3"=>prop[(key[1]-b'1') as usize]=a.decode_and_unescape_value(d)?.parse::<usize>().ok(),
+            _=>match key.rsplit(|&b|b==b':').next().unwrap_or(key){
+                b"paint_color"=>paint=Some(a.decode_and_unescape_value(d)?.into_owned()),
+                b"mmu_segmentation"=>mmu=Some(a.decode_and_unescape_value(d)?.into_owned()),_=>{}
+            }
+        }
+    }
+    let [Some(a),Some(b),Some(c)]=v else{bail!("Invalid 3MF triangle indices")};
+    Ok(Face{v:[a,b,c],pid,prop,paint:paint.or(mmu).filter(|s|!s.is_empty())})
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Element {Model,Metadata,Resources,Colors,Object,Mesh,Vertices,Triangles,Components,Build,Other}
+struct PartParser<'a>{
+    path:&'a str, part:Part, stack:Vec<Element>, root_seen:bool,
+    object:Option<(u32,Object)>, colors:Option<(u32,Vec<Color>)>, metadata:Option<(String,String)>,
+}
+impl<'a> PartParser<'a>{
+    fn new(path:&'a str)->Self{Self{path,part:Part{unit:1.,objects:HashMap::new(),colors:HashMap::new(),build:vec![],metadata:BTreeMap::new()},stack:vec![],root_seen:false,object:None,colors:None,metadata:None}}
+    fn start(&mut self,e:&BytesStart<'_>,d:Decoder)->Result<()> {
+        use Element::{Model,Metadata,Resources,Colors,Object as ObjectTag,Mesh,Vertices,Triangles,Components,Build,Other};
+        if self.stack.len()>=256{bail!("3MF XML nesting limit exceeded")}
+        let local=e.local_name();let name=local.as_ref();let parent=self.stack.last().copied();
+        let kind=match (parent,name){
+            (None,b"model") if !self.root_seen=>{
+                self.root_seen=true;
+                self.part.unit=match xml_attr(e,b"unit",false,d)?.as_deref().unwrap_or("millimeter"){
+                    "micron"=>0.001,"millimeter"=>1.,"centimeter"=>10.,"inch"=>25.4,"foot"=>304.8,"meter"=>1000.,s=>bail!("Unknown 3MF unit {s}")};Model
+            },
+            (None,_)=>bail!("Not a single 3MF model document: {}",self.path),
+            (Some(Model),b"metadata")=>{self.metadata=xml_attr(e,b"name",false,d)?.map(|s|(s.into_owned(),String::new()));Metadata},
+            (Some(Model),b"resources")=>Resources,
+            (Some(Model),b"build")=>Build,
+            (Some(Resources),b"basematerials"|b"colorgroup")=>{self.colors=Some((xml_req(e,b"id",d)?,vec![]));Colors},
+            (Some(Colors),b"base"|b"color")=>{
+                let c=xml_attr(e,b"displaycolor",false,d)?.or(xml_attr(e,b"color",false,d)?).as_deref().and_then(hex_color).unwrap_or(NEUTRAL);
+                self.colors.as_mut().context("Color group missing")?.1.push(c);Other
+            },
+            (Some(Resources),b"object")=>{
+                self.object=Some((xml_req(e,b"id",d)?,Object{name:xml_attr(e,b"name",false,d)?.unwrap_or_default().into_owned(),pid:xml_opt(e,b"pid",d)?,pindex:xml_opt(e,b"pindex",d)?,positions:vec![],faces:vec![],components:vec![]}));ObjectTag
+            },
+            (Some(ObjectTag),b"mesh")=>Mesh,
+            (Some(ObjectTag),b"components")=>Components,
+            (Some(Mesh),b"vertices")=>Vertices,
+            (Some(Mesh),b"triangles")=>Triangles,
+            (Some(Vertices),b"vertex")=>{
+                let obj=&mut self.object.as_mut().context("Vertex outside object")?.1;
+                // Bound the vertex count as well as the existing triangle limit.
+                if obj.positions.len()>=MAX_TRIANGLES*3{bail!("3MF mesh exceeds vertex limit")}
+                obj.positions.push(stream_vertex(e,self.part.unit,d)?);Other
+            },
+            (Some(Triangles),b"triangle")=>{
+                let obj=&mut self.object.as_mut().context("Triangle outside object")?.1;
+                if obj.faces.len()>=MAX_TRIANGLES{bail!("3MF mesh exceeds triangle limit")}
+                obj.faces.push(stream_face(e,d)?);Other
+            },
+            (Some(Components),b"component")=>{self.object.as_mut().context("Component outside object")?.1.components.push(stream_ref(e,self.path,self.part.unit,d)?);Other},
+            (Some(Build),b"item")=>{self.part.build.push(stream_ref(e,self.path,self.part.unit,d)?);Other},
+            _=>Other,
+        };self.stack.push(kind);Ok(())
+    }
+    fn end(&mut self)->Result<()> {
+        match self.stack.pop().context("Unexpected 3MF closing element")?{
+            Element::Object=>{
+                let (id,obj)=self.object.take().context("Missing 3MF object")?;
+                if obj.faces.iter().any(|f|f.v.iter().any(|&i|i>=obj.positions.len())){bail!("3MF triangle index out of bounds")}
+                if self.part.objects.insert(id,obj).is_some(){bail!("Duplicate 3MF object id {id}")}
+            },
+            Element::Colors=>{let (id,colors)=self.colors.take().context("Missing 3MF color group")?;self.part.colors.insert(id,colors);},
+            Element::Metadata=>{if let Some((name,text))=self.metadata.take(){self.part.metadata.insert(name,text);}},
+            _=>{}
+        }Ok(())
+    }
+    fn text(&mut self,text:&str)->Result<()> {
+        if self.stack.last()==Some(&Element::Metadata){if let Some((_,s))=&mut self.metadata{
+            if s.len().saturating_add(text.len())>16*1024*1024{bail!("3MF model metadata field exceeds 16 MiB")}
+            s.push_str(text);
+        }}else if self.stack.is_empty()&&!text.trim().is_empty(){bail!("Unexpected text outside 3MF model")}
+        Ok(())
+    }
+}
+fn parse_part_stream<R:BufRead>(input:R,path:&str,limit:u64)->Result<(Part,u64)>{
+    let mut reader=Reader::from_reader(input);let mut buf=Vec::with_capacity(4096);
+    let mut parser=PartParser::new(path);
+    loop {
+        let event=reader.read_event_into(&mut buf)?;
+        check_entry_size(path,reader.buffer_position(),limit)?;
+        let decoder=reader.decoder();
+        match event {
+            Event::Start(e)=>parser.start(&e,decoder)?,
+            Event::Empty(e)=>{parser.start(&e,decoder)?;parser.end()?;},
+            Event::End(_)=>parser.end()?,
+            Event::Text(e)=>{if parser.stack.last()==Some(&Element::Metadata)||parser.stack.is_empty(){parser.text(&e.unescape()?)?;}},
+            Event::CData(e)=>{if parser.stack.last()==Some(&Element::Metadata)||parser.stack.is_empty(){parser.text(std::str::from_utf8(e.as_ref())?)?;}},
+            Event::DocType(_)=>bail!("DOCTYPE is not supported in 3MF model XML"),
+            Event::Eof=>break,
+            _=>{}
+        }
+        buf.clear();
+    }
+    if !parser.root_seen||!parser.stack.is_empty(){bail!("Incomplete 3MF model XML: {path}")}
+    Ok((parser.part,reader.buffer_position()))
+}
+fn read_model_part(z:&mut ZipArchive<File>,path:&str,limit:u64)->Result<(Part,u64)>{
+    let mut file=z.by_name(path).with_context(||format!("3MF model part not found: {path}"))?;
+    check_entry_size(path,file.size(),limit)?;
+    let expected=file.size();
+    let mut bounded=(&mut file).take(limit+1);
+    let input=BufReader::with_capacity(128*1024,&mut bounded);
+    let (part,_)=parse_part_stream(input,path,limit)?;
+    let actual=limit+1-bounded.limit();
+    check_entry_size(path,actual,limit)?;
+    if actual!=expected{bail!("3MF model XML size mismatch: {path} (expected {expected}, read {actual})")}
+    Ok((part,actual))
 }
 fn value_string(v:&Value)->String { match v {Value::String(s)=>s.clone(),Value::Array(a)=>a.iter().map(value_string).collect::<Vec<_>>().join(", "),_=>v.to_string()} }
 fn values(v:Option<&Value>)->Vec<String> {match v {Some(Value::Array(a))=>a.iter().map(value_string).collect(),Some(Value::String(s))=>s.split(';').map(str::to_owned).collect(),Some(v)=>vec![value_string(v)],None=>vec![]}}
@@ -360,18 +478,21 @@ impl Builder<'_> {
 }
 /// Decode only on explicit Project inspection, not on model import. Read
 /// directly from the ZIP without extracting arbitrary files to disk.
-pub fn read_picture(z:&mut ZipArchive<File>,name:&str,max_side:u32)->Option<image::RgbaImage>{
-    if crate::project_content::picture_group(name).is_none(){return None}
-    let mut f=z.by_name(name).ok()?;
+pub fn read_picture_bytes(z:&mut ZipArchive<File>,name:&str)->Result<Vec<u8>>{
+    if crate::project_content::picture_group(name).is_none(){bail!("Not an embedded author picture")}
     const PHOTO_BYTES:u64=32*1024*1024;
-    if f.size()>PHOTO_BYTES{return None}
-    let mut bytes=Vec::new();(&mut f).take(PHOTO_BYTES+1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64>PHOTO_BYTES{return None}
-    let reader=image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?;
-    let (w,h)=reader.into_dimensions().ok()?;
-    if w==0||h==0||u64::from(w)*u64::from(h)>32_000_000{return None;}
-    let im=image::load_from_memory(&bytes).ok()?;
-    Some(if w.max(h)>max_side{im.resize(max_side,max_side,image::imageops::FilterType::Lanczos3).to_rgba8()}else{im.to_rgba8()})
+    read_entry_limited(z,name,PHOTO_BYTES)?.context("Embedded picture no longer available")
+}
+pub fn decode_picture(bytes:&[u8])->Result<image::DynamicImage>{
+    let reader=image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let (w,h)=reader.into_dimensions()?;
+    if w==0||h==0||u64::from(w)*u64::from(h)>32_000_000{bail!("Embedded picture exceeds 32 megapixel decode limit")}
+    Ok(image::load_from_memory(bytes)?)
+}
+pub fn read_picture(z:&mut ZipArchive<File>,name:&str,max_side:u32)->Option<image::RgbaImage>{
+    let bytes=read_picture_bytes(z,name).ok()?;
+    let im=decode_picture(&bytes).ok()?;
+    Some(if im.width().max(im.height())>max_side{im.resize(max_side,max_side,image::imageops::FilterType::Lanczos3).to_rgba8()}else{im.to_rgba8()})
 }
 fn collect_pictures(z:&ZipArchive<File>,project:&mut Project){
     use crate::project_content::{metadata,picture_group,sort_pictures};
@@ -394,19 +515,19 @@ pub fn load(path:&Path)->Result<(Model,Project)> {
             }
         }
     }
+    let xml_start=std::time::Instant::now();
     let mut parts=HashMap::new();let mut todo=vec![root.clone()];let mut bytes_total=0u64;
     while let Some(p)=todo.pop() {
         if parts.contains_key(&p){continue;}
         if parts.len()>=1024{bail!("Too many 3MF model parts");}
         let remaining=MAX_MODEL_TOTAL.saturating_sub(bytes_total);
-        let data=read_entry_limited(&mut z,&p,MAX_MODEL_ENTRY.min(remaining))?.with_context(||format!("3MF model part not found: {p}"))?;
-        bytes_total+=data.len() as u64;
-        let parsed=parse_part(&data,&p).with_context(||format!("Reading {p}"))?;
+        let (parsed,used)=read_model_part(&mut z,&p,MAX_MODEL_ENTRY.min(remaining)).with_context(||format!("Reading {p}"))?;
+        bytes_total+=used;
         for r in parsed.build.iter().chain(parsed.objects.values().flat_map(|o|o.components.iter())) {if r.path!=p {todo.push(r.path.clone());}}
         parts.insert(p,parsed);
     }
     let rp=&parts[&root];
-    let mut project=Project{metadata:rp.metadata.clone(),archive:path.canonicalize().unwrap_or_else(|_|path.to_owned()),..Default::default()};
+    let mut project=Project{metadata:rp.metadata.clone(),archive:path.canonicalize().unwrap_or_else(|_|path.to_owned()),model_xml_bytes:bytes_total,model_xml_ms:xml_start.elapsed().as_secs_f64()*1000.,..Default::default()};
     let mut warnings=Vec::new();
     if parts.values().any(|p|p.unit!=rp.unit){warnings.push("3MF contains mixed model-part units; verify assembly placement.".into());}
     if let Some(data)=read_entry(&mut z,"Metadata/project_settings.config")? {if let Err(e)=parse_settings(&data,&mut project){warnings.push(format!("Project settings unavailable: {e}"));}}
@@ -439,6 +560,78 @@ pub fn load(path:&Path)->Result<(Model,Project)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn streaming_xml_handles_namespaces_attributes_and_metadata(){
+        let xml=br#"<?xml version="1.0"?><model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="urn:production" xmlns:b="urn:bambu" unit="centimeter"><metadata name="Title">A &amp; B</metadata><metadata name="Description"><![CDATA[<p>A</p>]]></metadata><resources><object id="1" name="A &amp; B"><mesh><vertices><vertex z="0" y="0" x="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v3="2" v1="0" v2="1" p1="3" b:paint_color="481" mmu_segmentation="4"/></triangles></mesh></object><object id="2"><components><component objectid="1" p:path="/3D/other.model" transform="1 0 0 0 1 0 0 0 1 2 3 4"/></components></object></resources><build><item objectid="2"/></build></model>"#;
+        let (p,n)=parse_part_stream(BufReader::with_capacity(7,&xml[..]),"3D/root.model",xml.len() as u64).unwrap();
+        assert_eq!(n,xml.len() as u64);assert_eq!(p.metadata["Title"],"A & B");assert_eq!(p.metadata["Description"],"<p>A</p>");
+        let o=&p.objects[&1];assert_eq!(o.name,"A & B");assert_eq!(o.positions,[Vec3::ZERO,Vec3::X*10.,Vec3::Y*10.]);
+        assert_eq!(o.faces[0].v,[0,1,2]);assert_eq!(o.faces[0].prop,[Some(3),None,None]);assert_eq!(o.faces[0].paint.as_deref(),Some("481"));
+        let r=&p.objects[&2].components[0];assert_eq!(r.path,"3D/other.model");assert_eq!(r.matrix.transform_point3(Vec3::ZERO),Vec3::new(20.,30.,40.));assert_eq!(p.build[0].id,2);
+    }
+    #[test] fn streaming_xml_rejects_truncation_invalid_indices_and_limits(){
+        for xml in ["<model>","<model></other>","<model/><model/>","<!DOCTYPE model><model/>","<model><resources><object id='1'><mesh><triangles><triangle v1='0' v2='1' v3='2'/></triangles></mesh></object></resources></model>"] {
+            assert!(parse_part_stream(xml.as_bytes(),"root.model",1024).is_err(),"{xml}");
+        }
+        assert!(parse_part_stream(b"<model/>".as_slice(),"root.model",3).is_err());
+    }
+    // Compare the streaming part representation to the previous DOM reader
+    // on all existing fixtures. The legacy implementation is test-only.
+fn child<'a,'b>(n:Node<'a,'b>, name:&str)->Option<Node<'a,'b>> { n.children().find(|&x|tag(x,name)) }
+fn attr_local<'a,'b>(n:Node<'a,'b>, name:&str)->Option<&'a str> { n.attributes().find(|a|a.name()==name).map(|a|a.value()) }
+fn req<T:std::str::FromStr>(n:Node<'_,'_>, k:&str)->Result<T> { n.attribute(k).and_then(|v|v.parse().ok()).ok_or_else(||anyhow!("Invalid 3MF {} attribute {k}",n.tag_name().name())) }
+fn reference(n:Node<'_,'_>, path:&str, unit:f32)->Result<Reference> {
+    Ok(Reference{path:match attr_local(n,"path"){Some(p)=>package_path(path,p)?,None=>path.to_owned()},id:req(n,"objectid")?,matrix:matrix(n.attribute("transform"),unit)?})
+}
+fn parse_part_legacy(data:&[u8], path:&str)->Result<Part> {
+    let xml=Document::parse(std::str::from_utf8(data)?)?;
+    let root=xml.root_element();
+    if !tag(root,"model") {bail!("Not a 3MF model document: {path}");}
+    let unit=match root.attribute("unit").unwrap_or("millimeter") {"micron"=>0.001,"millimeter"=>1.,"centimeter"=>10.,"inch"=>25.4,"foot"=>304.8,"meter"=>1000.,s=>bail!("Unknown 3MF unit {s}")};
+    let mut part=Part{unit,objects:HashMap::new(),colors:HashMap::new(),build:vec![],metadata:BTreeMap::new()};
+    for n in root.children().filter(|&n|tag(n,"metadata")) {if let Some(name)=n.attribute("name"){part.metadata.insert(name.to_owned(),n.text().unwrap_or("").to_owned());}}
+    if let Some(res)=child(root,"resources") {for n in res.children().filter(|x|x.is_element()) {
+        match n.tag_name().name() {
+            "basematerials"|"colorgroup"=>{
+                let mut colors=Vec::new();
+                for c in n.children().filter(|&c|tag(c,"base")||tag(c,"color")) { colors.push(c.attribute("displaycolor").or_else(||c.attribute("color")).and_then(hex_color).unwrap_or(NEUTRAL)); }
+                part.colors.insert(req(n,"id")?,colors);
+            },
+            "object"=>{
+                let id=req(n,"id")?;
+                let mut obj=Object{name:n.attribute("name").unwrap_or("").into(),pid:opt(n,"pid"),pindex:opt(n,"pindex"),positions:vec![],faces:vec![],components:vec![]};
+                if let Some(mesh)=child(n,"mesh") {
+                    if let Some(vs)=child(mesh,"vertices") {for v in vs.children().filter(|&v|tag(v,"vertex")) {
+                        let p=Vec3::new(req(v,"x")?,req(v,"y")?,req(v,"z")?)*unit;
+                        if !p.is_finite(){bail!("Invalid 3MF vertex");} obj.positions.push(p);
+                    }}
+                    if let Some(ts)=child(mesh,"triangles") {for t in ts.children().filter(|&t|tag(t,"triangle")) {
+                        let v:[usize;3]=[req(t,"v1")?,req(t,"v2")?,req(t,"v3")?];
+                        if v.iter().any(|&i|i>=obj.positions.len()){bail!("3MF triangle index out of bounds");}
+                        if obj.faces.len()>=MAX_TRIANGLES {bail!("3MF mesh exceeds triangle limit");}
+                        obj.faces.push(Face{v,pid:opt(t,"pid"),prop:[opt(t,"p1"),opt(t,"p2"),opt(t,"p3")],paint:attr_local(t,"paint_color").or_else(||attr_local(t,"mmu_segmentation")).filter(|s|!s.is_empty()).map(str::to_owned)});
+                    }}
+                }
+                if let Some(cs)=child(n,"components") {for c in cs.children().filter(|&c|tag(c,"component")) {obj.components.push(reference(c,path,unit)?);}}
+                if part.objects.insert(id,obj).is_some(){bail!("Duplicate 3MF object id {id}");}
+            },_=>{}
+        }
+    }}
+    if let Some(build)=child(root,"build") {for n in build.children().filter(|&n|tag(n,"item")) {part.build.push(reference(n,path,unit)?);}}
+    Ok(part)
+}
+    #[test] fn streaming_matches_legacy_fixture_parts(){
+        for fixture in ["painted_project.3mf","standard_materials.3mf","project_gallery.3mf"]{
+            let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(fixture);
+            let mut z=ZipArchive::new(File::open(path).unwrap()).unwrap();
+            let names:Vec<_>=z.file_names().filter(|n|n.ends_with(".model")).map(str::to_owned).collect();
+            for name in names {
+                let bytes=read_entry(&mut z,&name).unwrap().unwrap();
+                let old=parse_part_legacy(&bytes,&name).unwrap();
+                let (new,n)=read_model_part(&mut z,&name,MAX_MODEL_ENTRY).unwrap();
+                assert_eq!(n,bytes.len() as u64);assert_eq!(old,new,"{fixture}: {name}");
+            }
+        }
+    }
     #[test] fn geometry_entry_budget_is_separate_from_metadata(){
         assert!(check_entry_size("3D/3dmodel.model",300*MIB,MAX_MODEL_ENTRY).is_ok());
         assert!(check_entry_size("Metadata/project_settings.config",300*MIB,MAX_ENTRY).is_err());
@@ -514,6 +707,10 @@ mod tests {
         let mut zip=ZipArchive::new(File::open(&path).unwrap()).unwrap();
         for name in p.model_pictures.iter().chain(&p.profile_pictures){assert!(read_picture(&mut zip,name,192).is_some());}
         assert!(read_picture(&mut zip,"Metadata/plate_1.png",192).is_none());
+        let original=read_picture_bytes(&mut zip,&p.model_pictures[0]).unwrap();
+        let mut direct=Vec::new();zip.by_name(&p.model_pictures[0]).unwrap().read_to_end(&mut direct).unwrap();
+        assert_eq!(original,direct);assert!(decode_picture(&original).is_ok());
+        assert!(read_picture_bytes(&mut zip,"Metadata/plate_1.png").is_err());
         assert!(read_picture(&mut zip,"Auxiliaries/.thumbnails/thumbnail_3mf.png",192).is_none());
         assert_eq!(crate::project_content::model_url(&p.metadata).as_deref(),Some("https://example.com/model"));
         let desc=crate::project_content::description(crate::project_content::metadata(&p.metadata,"Description").unwrap());

@@ -2,8 +2,9 @@
 use crate::three_mf::Project;
 use eframe::egui;
 
-use crate::project_content::{description,metadata,model_url};
-use std::{fs::File,path::Path};
+use crate::project_content::{description,metadata,model_url,makerworld_search_url};
+use std::{borrow::Cow,fs::File,path::Path};
+use anyhow::{Context,Result};
 use zip::ZipArchive;
 
 #[derive(Default)]
@@ -14,6 +15,8 @@ struct Gallery {
     full: Option<egui::TextureHandle>,
     attempted: Option<usize>,
     expanded: bool,
+    status: Option<(bool,String)>,
+    clipboard: Option<arboard::Clipboard>,
 }
 fn texture(ctx:&egui::Context,name:&str,im:image::RgbaImage)->egui::TextureHandle{
     let size=[im.width() as usize,im.height() as usize];
@@ -31,7 +34,7 @@ impl Gallery {
     }
     fn select(&mut self,ctx:&egui::Context,archive:&Path,paths:&[String]){
         if self.attempted==Some(self.selected){return}
-        self.attempted=Some(self.selected);self.full=None;
+        self.attempted=Some(self.selected);self.full=None;self.status=None;
         let Some(name)=paths.get(self.selected)else{return};
         let Some(mut z)=File::open(archive).ok().and_then(|f|ZipArchive::new(f).ok())else{return};
         // Keep only one high-resolution image per gallery in GPU memory.
@@ -67,6 +70,28 @@ impl Gallery {
         // and the counter agree in the same frame.
         if self.attempted!=Some(self.selected){ui.ctx().request_repaint();self.select(ui.ctx(),archive,paths);}
     }
+    fn picture_action(&mut self,archive:&Path,name:&str,copy:bool)->Result<Option<String>>{
+        let mut z=ZipArchive::new(File::open(archive)?)?;
+        let bytes=crate::three_mf::read_picture_bytes(&mut z,name)?;
+        if copy {
+            let image=crate::three_mf::decode_picture(&bytes)?.to_rgba8();
+            let (width,height)=image.dimensions();
+            if self.clipboard.is_none(){self.clipboard=Some(arboard::Clipboard::new()?);}
+            self.clipboard.as_mut().context("Clipboard unavailable")?.set_image(arboard::ImageData{
+                width:width as usize,height:height as usize,bytes:Cow::Owned(image.into_raw()),
+            })?;
+            Ok(Some(format!("Copied image: {width} x {height}")))
+        }else{
+            let file=name.rsplit('/').next().unwrap_or("picture.png");
+            // Do not change format or recompress the embedded author picture.
+            let safe:String=file.chars().map(|c|if c.is_control()||matches!(c,'<'|'>'|':'|'"'|'/'|'\\'|'|'|'?'|'*'){'_'}else{c}).collect();
+            let mut dialog=rfd::FileDialog::new().set_file_name(&safe);
+            if let Some(ext)=file.rsplit_once('.').map(|(_,e)|e){dialog=dialog.add_filter("Original image",&[ext]);}
+            let Some(path)=dialog.save_file()else{return Ok(None)};
+            std::fs::write(&path,bytes)?;
+            Ok(Some(format!("Saved: {}",path.display())))
+        }
+    }
     fn enlarged(&mut self,ctx:&egui::Context,archive:&Path,paths:&[String],heading:&str){
         if !self.expanded||paths.is_empty(){return}
         self.select(ctx,archive,paths);
@@ -83,8 +108,20 @@ impl Gallery {
                 self.select(ctx,archive,paths);
                 if let Some(tex)=self.full.as_ref().or_else(||self.thumbs.get(self.selected).and_then(Option::as_ref)){
                     let size=fit_image(tex.size_vec2(),egui::vec2(ui.available_width(),(screen.y*0.72).min(ui.available_height().max(100.))));
-                    ui.vertical_centered(|ui|{ui.image((tex.id(),size));});
+                    let id=tex.id();
+                    let mut action=None;
+                    ui.vertical_centered(|ui|{
+                        let response=ui.add(egui::Image::new((id,size)).sense(egui::Sense::click())).on_hover_text("Right-click to save or copy the original picture");
+                        response.context_menu(|ui|{
+                            if ui.button("Save image as...").clicked(){action=Some(false);ui.close_menu();}
+                            if ui.button("Copy image").clicked(){action=Some(true);ui.close_menu();}
+                        });
+                    });
+                    if let Some(copy)=action {if let Some(name)=paths.get(self.selected){
+                        match self.picture_action(archive,name,copy){Ok(Some(msg))=>self.status=Some((true,msg)),Ok(None)=>{},Err(e)=>self.status=Some((false,format!("Image action failed: {e:#}")))}
+                    }}
                 }else{ui.label("Picture unavailable.");}
+                if let Some((ok,msg))=&self.status{if *ok{ui.label(msg);}else{ui.colored_label(egui::Color32::LIGHT_RED,msg);}}
             });
         self.expanded=open;
     }
@@ -120,7 +157,15 @@ impl ProjectUi {
                             ui.add_space(8.);
                             let title=metadata(&p.metadata,"Title").or_else(||metadata(&p.metadata,"ProfileTitle")).unwrap_or("Untitled project");
                             let title=html_escape::decode_html_entities(title);
-                            if let Some(url)=url{ui.hyperlink_to(egui::RichText::new(title.as_ref()).heading(),url.as_str()).on_hover_text(url.as_str());}else{ui.heading(title.as_ref()).on_hover_text("No public model URL could be resolved from the embedded metadata. No online lookup is performed.");}
+                            if let Some(url)=url{ui.hyperlink_to(egui::RichText::new(title.as_ref()).heading(),url.as_str()).on_hover_text(url.as_str());}else{
+                                ui.heading(title.as_ref());
+                                ui.horizontal_wrapped(|ui|{
+                                    ui.small("Direct source link unavailable.");
+                                    if let Some(raw)=metadata(&p.metadata,"Title").or_else(||metadata(&p.metadata,"ProfileTitle")){
+                                        if let Some(search)=makerworld_search_url(raw){ui.hyperlink_to("Search MakerWorld",search).on_hover_text("Opens a title search in your browser. This is not a verified model link.");}
+                                    }
+                                });
+                            }
                             if let Some(author)=metadata(&p.metadata,"Designer"){ui.label(html_escape::decode_html_entities(author).as_ref());}
                             if !desc.is_empty(){ui.separator();ui.heading("Description");show_description(ui,desc);}
                             if metadata(&p.metadata,"ProfileTitle").is_some()||!profile_desc.is_empty()||!p.profile_pictures.is_empty(){
@@ -132,6 +177,7 @@ impl ProjectUi {
                             }
                             if let Some(app)=metadata(&p.metadata,"Application"){ui.small(app);}
                             ui.separator();
+                            ui.label(format!("Model XML: {:.1} MiB | read + parse: {:.1} ms",p.model_xml_bytes as f64/1048576.,p.model_xml_ms));
                             ui.label(format!("Original triangle instances: {}",p.source_faces));
                             ui.label(format!("Paint-coded triangle instances: {}",p.painted_faces));
                             ui.label(format!("Decoded triangles before optimization: {}",p.decoded_faces));
