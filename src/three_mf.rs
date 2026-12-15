@@ -34,6 +34,19 @@ pub struct Project {
     pub degenerate_faces: usize,
     pub model_xml_bytes: u64,
     pub model_xml_ms: f64,
+    pub layer_colors: Option<LayerColors>,
+    pub layer_color_note: Option<String>,
+}
+// Shared, opaque height palette. The GPU gets normalized Y thresholds while
+// the UI retains the exact millimeter boundaries from the print profile.
+pub const MAX_LAYER_BANDS: usize = 64;
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerBand { pub start_mm: f32, pub color: Color, pub slot: usize }
+#[derive(Clone, Debug)]
+pub struct LayerColors {
+    pub bands: Vec<LayerBand>,
+    pub plate_count: usize,
+    pub gpu_bands: [[f32;4]; MAX_LAYER_BANDS],
 }
 #[derive(Clone)]
 pub struct Filament { pub color:Option<[u8;4]>, pub kind:String, pub profile:String }
@@ -46,7 +59,7 @@ struct Object { name:String, pid:Option<u32>, pindex:Option<usize>, positions:Ve
 #[derive(Debug,PartialEq)]
 struct Part { unit:f32, objects:HashMap<u32,Object>, colors:HashMap<u32,Vec<Color>>, build:Vec<Reference>, metadata:BTreeMap<String,String> }
 #[derive(Default)]
-struct Assignments { objects:HashMap<u32,(String,Option<usize>)>, parts:HashMap<(u32,u32),(String,Option<usize>)>, non_model:HashSet<(u32,u32)> }
+struct Assignments { objects:HashMap<u32,(String,Option<usize>)>, parts:HashMap<(u32,u32),(String,Option<usize>)>, non_model:HashSet<(u32,u32)>, plate_objects:BTreeMap<u32,HashSet<u32>> }
 fn tag(n:Node<'_,'_>, name:&str)->bool { n.is_element() && n.tag_name().name()==name }
 fn opt<T:std::str::FromStr>(n:Node<'_,'_>, k:&str)->Option<T> { n.attribute(k).and_then(|v|v.parse().ok()) }
 fn hex_color(s:&str)->Option<Color> {
@@ -289,9 +302,120 @@ fn parse_model_settings(data:&[u8],project:&mut Project)->Result<Assignments> {
             let name=meta(n,"plater_name").unwrap_or_default();
             let count=n.children().filter(|&c|tag(c,"model_instance")).count();
             project.plates.push(format!("Plate {id} {name} — {count} instance(s)"));
+            if let Ok(plate_id)=id.parse::<u32>() {
+                let ids=a.plate_objects.entry(plate_id).or_default();
+                for instance in n.children().filter(|&c|tag(c,"model_instance")) {
+                    if let Some(object_id)=meta(instance,"object_id").and_then(|s|s.parse().ok()) {ids.insert(object_id);}
+                }
+            }
         }
     }
     Ok(a)
+}
+// A tool-change height is the TOP of the first layer printed with the new
+// filament, not its bottom. Only accept fixed-height schedules that align
+// with the declared layer grid; never guess an adaptive layer thickness.
+fn layer_start(top: f32, first: f32, height: f32)->Result<f32> {
+    if !top.is_finite() || top<=0. {bail!("Invalid layer change height");}
+    let n=((top-first)/height).round();
+    if n<0. || (top-(first+n*height)).abs()>0.001 {bail!("Layer change is not on the fixed-height layer grid");}
+    Ok(if n==0. {0.} else {first+(n-1.)*height})
+}
+fn layer_schedule(data:&[u8], project:&Project, assign:&Assignments, build:&[Reference])->Result<Option<(Vec<LayerBand>,usize)>> {
+    let doc=Document::parse(std::str::from_utf8(data)?)?;
+    let root=doc.root_element();
+    if !tag(root,"custom_gcodes_per_layer") {bail!("Unknown layer-change XML format");}
+    let plates:Vec<_>=root.children().filter(|&n|tag(n,"plate")).collect();
+    if plates.is_empty() {return Ok(None);}
+    // Ignore pause-only projects. Arbitrary custom commands are never executed.
+    if !root.descendants().any(|n|tag(n,"layer") && (matches!(n.attribute("type"),Some("0"|"2")) || n.attribute("gcode")==Some("tool_change"))) {return Ok(None);}
+    if project.painted_faces>0 {bail!("Layer colors unavailable for painted geometry");}
+    if project.settings.get("print_sequence").is_some_and(|s|s=="by object" || s=="by_object") {bail!("Sequential object printing is not supported by layer colors");}
+    if project.settings.get("raft_layers").is_some_and(|s|s.parse::<u32>()!=Ok(0)) {bail!("Layer colors unavailable with a raft");}
+    if project.details.iter().any(|(k,_)| [" / layer_height"," / initial_layer_print_height"," / first_layer_height"," / raft_layers"].iter().any(|suffix|k.ends_with(*suffix))) {bail!("Object-specific layer height or raft overrides are not supported");}
+    let positive=|keys:&[&str]|->Result<f32>{
+        keys.iter().find_map(|k|project.settings.get(*k)).and_then(|s|s.parse::<f32>().ok())
+            .filter(|v|v.is_finite() && *v>0.).context("Missing or invalid fixed layer height")
+    };
+    let first=positive(&["initial_layer_print_height","first_layer_height"])?;
+    let height=positive(&["layer_height"])?;
+    // A single initial filament must be shared by all printed geometry.
+    let mut initial=None;
+    for r in build {
+        let slot=assign.objects.get(&r.id).and_then(|v|v.1).unwrap_or(1);
+        if initial.is_some_and(|v|v!=slot) || assign.parts.iter().any(|((obj,_),(_,s))|*obj==r.id && s.is_some_and(|v|v!=slot)) {bail!("Multiple initial filaments; not a global layer-color project");}
+        initial=Some(slot);
+    }
+    let slot=initial.context("No build objects")?;
+    let base=slot_color(project,slot).context("Missing initial filament color")?;
+    let mut plate_ids=HashSet::new();
+    let mut shared:Option<Vec<LayerBand>>=None;
+    for plate in plates {
+        let id=plate.children().find(|&n|tag(n,"plate_info")).and_then(|n|opt::<u32>(n,"id")).context("Missing layer-change plate ID")?;
+        if id==0 || !plate_ids.insert(id) {bail!("Invalid or duplicate layer-change plate ID");}
+        let mode=plate.children().find(|&n|tag(n,"mode")).and_then(|n|n.attribute("value"));
+        if !matches!(mode,Some("MultiAsSingle"|"SingleExtruder")) {bail!("Not a global single-filament layer schedule");}
+        let mut bands=vec![LayerBand{start_mm:0.,color:base,slot}];
+        let mut events=Vec::new();
+        for n in plate.children().filter(|&n|tag(n,"layer")) {
+            let ty=n.attribute("type");
+            // Legacy tool_change marker is only trusted when type is absent.
+            let tool=ty==Some("2") || (ty.is_none() && n.attribute("gcode")==Some("tool_change"));
+            let manual=ty==Some("0");
+            if !tool && !manual {continue;}
+            if (tool && mode!=Some("MultiAsSingle")) || (manual && mode!=Some("SingleExtruder")) {bail!("Unsupported combination of layer event and print mode");}
+            let s=opt::<usize>(n,"extruder").filter(|&v|v>0 && v<=128).context("Invalid filament slot")?;
+            if tool && s>project.filaments.len() {bail!("Layer change references an unavailable filament slot");}
+            // Event color is an explicit snapshot; current project palette
+            // slots may have been remapped since the author set the change.
+            let color=n.attribute("color").and_then(hex_color).or_else(||if tool {slot_color(project,s)}else{None}).context("Missing layer event color")?;
+            let top=opt::<f32>(n,"top_z").context("Missing layer change height")?;
+            let start=layer_start(top,first,height)?;
+            events.push(LayerBand{start_mm:start,color:[color[0],color[1],color[2],255],slot:s});
+            if events.len()>=MAX_LAYER_BANDS {bail!("Layer color schedule exceeds 63 changes");}
+        }
+        events.sort_by(|a,b|a.start_mm.total_cmp(&b.start_mm));
+        if events.windows(2).any(|w|(w[0].start_mm-w[1].start_mm).abs()<0.00001) {bail!("Conflicting changes at the same layer height");}
+        for e in events {
+            if e.start_mm==0. {bands[0]=e;continue;}
+            if e.color!=bands.last().unwrap().color {bands.push(e);}
+        }
+        if shared.as_ref().is_some_and(|v|v!=&bands) {bail!("Different layer-color schedules on different plates");}
+        shared=Some(bands);
+    }
+    // The viewer currently renders all plates together. Only apply a shared
+    // palette when every build object belongs to a plate with that schedule.
+    let populated:HashSet<u32>=assign.plate_objects.iter().filter(|(_,ids)|!ids.is_empty()).map(|(&id,_)|id).collect();
+    if populated.is_empty() {
+        if plate_ids.len()!=1 || project.plates.len()>1 {bail!("Cannot match schedules to build plates");}
+    } else {
+        let objects:HashSet<u32>=assign.plate_objects.values().flat_map(|ids|ids.iter().copied()).collect();
+        if !populated.is_subset(&plate_ids) || build.iter().any(|r|!objects.contains(&r.id)) {bail!("Not all build objects have a layer-color schedule");}
+    }
+    let bands=shared.unwrap_or_default();
+    if bands.len()<2 {return Ok(None);}
+    Ok(Some((bands,plate_ids.len())))
+}
+fn prepare_layer_colors(data:&[u8], project:&Project, assign:&Assignments, build:&[Reference], meshes:&[Mesh], variable_heights:bool)->Result<Option<LayerColors>> {
+    let Some((mut bands,plate_count))=layer_schedule(data,project,assign,build)? else{return Ok(None)};
+    if variable_heights {bail!("Adaptive layer heights or layer ranges are not supported");}
+    let mut lo=Vec3::splat(f32::INFINITY);let mut hi=Vec3::splat(f32::NEG_INFINITY);
+    for m in meshes {for v in &m.vertices {let p=Vec3::from(v.p);lo=lo.min(p);hi=hi.max(p);}}
+    if !lo.is_finite() || !hi.is_finite() || lo.y< -0.02 {bail!("Model does not have a supported print-bed height");}
+    // Match Model::normalize exactly. 3MF Z is already converted to Y-up
+    // and build/component transforms and unit scaling have been applied.
+    let dimensions=hi-lo;let radius=dimensions.length()*0.5;
+    if !radius.is_finite() || radius<=0. {bail!("Invalid layer-color model bounds");}
+    let center=lo+dimensions*0.5;let scale=1./radius;
+    bands.retain(|b|b.start_mm<hi.y || b.start_mm==0.);
+    if bands.len()<2 {return Ok(None);}
+    let mut gpu_bands=[[0.;4];MAX_LAYER_BANDS];
+    for (i,b) in bands.iter().enumerate() {
+        let c=color_linear(b.color);
+        // A face exactly at the top of the previous layer retains its color.
+        gpu_bands[i]=[c[0],c[1],c[2],(b.start_mm+0.00001-center.y)*scale];
+    }
+    Ok(Some(LayerColors{bands,plate_count,gpu_bands}))
 }
 // Hex stream consumed from the least-significant nibble (right to left).
 // A leaf holds a filament state; a branch holds the edge split pattern.
@@ -624,6 +748,11 @@ pub fn load(path:&Path)->Result<(Model,Project)> {
     let Builder{meshes,warnings:extra,..}=builder;
     warnings.extend(extra);warnings.sort();
     if meshes.is_empty(){bail!("3MF has no supported build mesh (sliced G-code-only projects are not geometry files)");}
+    // Optional metadata failure must never prevent viewing the original mesh.
+    let variable_heights=z.file_names().any(|n|matches!(n,"Metadata/layer_heights_profile.txt"|"Metadata/layer_height_profile.txt"|"Metadata/layer_config_ranges.xml"));
+    let schedule=read_entry_limited(&mut z,"Metadata/custom_gcode_per_layer.xml",2*MIB)
+        .and_then(|data|match data {Some(d)=>prepare_layer_colors(&d,&project,&assignments,&rp.build,&meshes,variable_heights),None=>Ok(None)});
+    match schedule {Ok(colors)=>project.layer_colors=colors,Err(e)=>project.layer_color_note=Some(e.to_string())}
     let mut model=Model{name:path.file_name().unwrap_or_default().to_string_lossy().into_owned(),meshes,materials:vec![Material{color:[1.;4],..Default::default()}],dimensions:Vec3::ZERO,warnings};
     model.normalize()?;Ok((model,project))
 }
@@ -631,6 +760,54 @@ pub fn load(path:&Path)->Result<(Model,Project)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Compact reproduction of the Kanagawa two-plate schedule. The last
+    // event stores red explicitly even though filament slot 7 is now gray.
+    fn layer_fixture()->(Project,Assignments,Vec<Reference>,String) {
+        let mut p=Project::default();
+        parse_settings(br##"{"filament_colour":["#161616","#FFFFFF","#676767","#FFFFFF","#46A8F9","#0ACC38","#676767"],"layer_height":"0.08","initial_layer_print_height":"0.16","raft_layers":"0"}"##,&mut p).unwrap();
+        let a=parse_model_settings(br#"<config><object id="2"><metadata key="extruder" value="1"/></object><object id="4"><metadata key="extruder" value="1"/></object><plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="4"/></model_instance></plate><plate><metadata key="plater_id" value="2"/><model_instance><metadata key="object_id" value="2"/></model_instance></plate></config>"#,&mut p).unwrap();
+        let build=[2,4].map(|id|Reference{path:"root.model".into(),id,matrix:Mat4::IDENTITY}).to_vec();
+        let events=r##"<layer top_z="0.87999999523162842" type="2" extruder="2" color="#FFFFFF" extra="" gcode="tool_change"/><layer top_z="1.440000057220459" type="2" extruder="7" color="#C12E1F" extra="" gcode="tool_change"/><mode value="MultiAsSingle"/>"##;
+        let data=format!("<custom_gcodes_per_layer><plate><plate_info id=\"1\"/>{events}</plate><plate><plate_info id=\"2\"/>{events}</plate></custom_gcodes_per_layer>");
+        (p,a,build,data)
+    }
+    #[test] fn layer_colors_match_kanagawa_events_and_physical_height(){
+        let (p,a,build,data)=layer_fixture();
+        let verts=[Vec3::new(0.,0.,0.),Vec3::new(450.,2.08,200.),Vec3::new(20.,0.88,10.)].map(|v|Vertex{p:v.to_array(),n:[0.,1.,0.],uv:[0.;2],color:[1.;4]}).to_vec();
+        let mesh=Mesh{name:"Relief".into(),vertices:verts,indices:vec![0,1,2],material:0};
+        let mut model=Model{name:"Relief".into(),meshes:vec![mesh],materials:vec![Material::default()],dimensions:Vec3::ZERO,warnings:vec![]};
+        let colors=prepare_layer_colors(data.as_bytes(),&p,&a,&build,&model.meshes,false).unwrap().unwrap();
+        assert_eq!(colors.plate_count,2);assert_eq!(colors.bands.len(),3);
+        assert_eq!(colors.bands[0].color,[22,22,22,255]);assert_eq!(colors.bands[1].color,[255;4]);assert_eq!(colors.bands[2].color,[193,46,31,255]);
+        assert!((colors.bands[1].start_mm-0.8).abs()<1e-6);assert!((colors.bands[2].start_mm-1.36).abs()<1e-6);
+        model.normalize().unwrap();
+        assert!(model.meshes[0].vertices[2].p[1]>colors.gpu_bands[1][3]);
+        assert!(model.meshes[0].vertices[2].p[1]<colors.gpu_bands[2][3]);
+        let radius=model.dimensions.length()*0.5;
+        let y=|mm:f32|(mm-model.dimensions.y*0.5)/radius;
+        // Same strict comparison as WGSL: exact old layer top remains old.
+        let classify=|mm:f32|colors.gpu_bands[..colors.bands.len()].iter().rposition(|b|y(mm)>b[3]).unwrap_or(0);
+        for (z,i) in [(0.,0),(0.8,0),(0.8001,1),(0.88,1),(1.36,1),(1.3601,2),(2.08,2)] {assert_eq!(classify(z),i,"{z}");}
+        assert!(prepare_layer_colors(data.as_bytes(),&p,&a,&build,&model.meshes,true).is_err());
+    }
+    #[test] fn layer_colors_reject_ambiguous_projects(){
+        let (mut p,a,build,data)=layer_fixture();
+        let inconsistent=data.replacen("#C12E1F","#00FF00",1);
+        assert!(layer_schedule(inconsistent.as_bytes(),&p,&a,&build).is_err());
+        let wrong_height=data.replace("1.440000057220459","1.41");
+        assert!(layer_schedule(wrong_height.as_bytes(),&p,&a,&build).is_err());
+        let wrong_slot=data.replace("extruder=\"7\"","extruder=\"8\"");
+        assert!(layer_schedule(wrong_slot.as_bytes(),&p,&a,&build).is_err());
+        let pause=data.replace("type=\"2\"","type=\"1\"").replace("tool_change","pause");
+        assert!(layer_schedule(pause.as_bytes(),&p,&a,&build).unwrap().is_none());
+        p.painted_faces=1;assert!(layer_schedule(data.as_bytes(),&p,&a,&build).is_err());
+    }
+    #[test] fn layer_start_handles_first_layer_and_rejects_non_grid_heights(){
+        assert_eq!(layer_start(0.16,0.16,0.08).unwrap(),0.);
+        assert!((layer_start(0.24,0.16,0.08).unwrap()-0.16).abs()<1e-6);
+        assert!(layer_start(0.22,0.16,0.08).is_err());
+        assert!(layer_start(f32::NAN,0.16,0.08).is_err());
+    }
     #[test] fn streaming_xml_handles_namespaces_attributes_and_metadata(){
         let xml=br#"<?xml version="1.0"?><model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="urn:production" xmlns:b="urn:bambu" unit="centimeter"><metadata name="Title">A &amp; B</metadata><metadata name="Description"><![CDATA[<p>A</p>]]></metadata><resources><object id="1" name="A &amp; B"><mesh><vertices><vertex z="0" y="0" x="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v3="2" v1="0" v2="1" p1="3" b:paint_color="481" mmu_segmentation="4"/></triangles></mesh></object><object id="2"><components><component objectid="1" p:path="/3D/other.model" transform="1 0 0 0 1 0 0 0 1 2 3 4"/></components></object></resources><build><item objectid="2"/></build></model>"#;
         let (p,n)=parse_part_stream(BufReader::with_capacity(7,&xml[..]),"3D/root.model",xml.len() as u64).unwrap();

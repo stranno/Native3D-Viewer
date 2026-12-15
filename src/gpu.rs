@@ -317,6 +317,9 @@ pub struct Gpu {
     pub id: Option<egui::TextureId>,
     camera: w::Buffer,
     camera_bind: w::BindGroup,
+    layer_palette: w::Buffer,
+    layer_band_count: u32,
+    pub use_layer_colors: bool,
     layout: w::BindGroupLayout,
     opaque: w::RenderPipeline,
     opaque_3mf: w::RenderPipeline,
@@ -419,7 +422,7 @@ impl Gpu {
         let d = &rs.device;
         let cl = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("camera layout"),
-            entries: &[uniform_binding(0, w::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &[uniform_binding(0, w::ShaderStages::VERTEX_FRAGMENT), uniform_binding(1, w::ShaderStages::FRAGMENT)],
         });
         let layout = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("material layout"),
@@ -449,13 +452,17 @@ impl Gpu {
             usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let layer_palette=d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label:Some("layer color palette"), contents:bytemuck::cast_slice(&[[0.0f32;4];crate::three_mf::MAX_LAYER_BANDS]),
+            usage:w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,
+        });
         let camera_bind = d.create_bind_group(&w::BindGroupDescriptor {
             label: None,
             layout: &cl,
             entries: &[w::BindGroupEntry {
                 binding: 0,
                 resource: camera.as_entire_binding(),
-            }],
+            }, w::BindGroupEntry{binding:1,resource:layer_palette.as_entire_binding()}],
         });
         let pl = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: None,
@@ -480,6 +487,7 @@ impl Gpu {
             id: None,
             camera,
             camera_bind,
+            layer_palette, layer_band_count:0, use_layer_colors:false,
             layout,
             opaque,
             opaque_3mf,
@@ -492,6 +500,11 @@ impl Gpu {
             materials: vec![],
             bytes: 0,
         }
+    }
+    pub fn set_layer_colors(&mut self, colors:Option<&crate::three_mf::LayerColors>) {
+        self.layer_band_count=colors.map_or(0,|c|c.bands.len() as u32);
+        self.use_layer_colors=self.layer_band_count>1;
+        if let Some(c)=colors {self.rs.queue.write_buffer(&self.layer_palette,0,bytemuck::cast_slice(&c.gpu_bands));}
     }
     pub fn resize(&mut self, requested: [u32; 2]) -> bool {
         let max = self.rs.device.limits().max_texture_dimension_2d;
@@ -748,6 +761,7 @@ impl Gpu {
             u.relief = light.extend(relief.ambient).to_array();
             u.relief_half = half.extend(0.0).to_array();
         }
+        if self.use_layer_colors {u.options[2]=self.layer_band_count as f32;}
         q.write_buffer(&self.camera, 0, bytemuck::bytes_of(&u));
         let mut p = enc.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("model pass"),

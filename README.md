@@ -1,4 +1,4 @@
-# Native3D Viewer — Phase 2 (v0.4.9 experimental)
+# Native3D Viewer — Phase 2 (v0.4.10 experimental)
 
 Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
 
@@ -171,6 +171,15 @@ References for format behavior (no upstream slicer source files included):
 - Apply corrected normals before paint subdivision and exact vertex welding, so Lit, Relief, Solid, Normals and PNG captures use the same result. Unlit, original positions and colors are unchanged. Uniform-paint simplification and vertex sharing may produce different imported counts. Extra normal-group storage and processing may change peak RAM, import time and GPU vertex counts; GPU stride, shader and draw pipeline are unchanged. Assimp/STEP normals are untouched.
 - Added regression tests for a painted extruded planar cap and gently curved normals. No new dependencies. Rust compilation, actual Windows window placement, image fidelity on the reported model and performance measurements still require validation.
 
+
+## v0.4.10 — Opaque filament colors by print height
+
+- Reads `Metadata/custom_gcode_per_layer.xml` from Bambu Studio / OrcaSlicer projects, including unsliced HueForge files. Explicit event colors take precedence over the current filament slot palette.
+- Converts each change's first-layer top Z into the corresponding layer-bottom threshold using the first and regular layer heights. Thresholds use the same physical build-space transform and normalization as the model (3MF Z becomes viewer Y).
+- Automatically enables **Layer colors** for compatible projects; use **Color source > Model** to restore the original colors. The collapsible band list displays millimeter boundaries, slots and RGB values. Lit, Unlit and Relief, including PNG captures, use the same palette; diagnostic modes remain unchanged.
+- Uses interpolated fragment height, a 1 KiB uniform palette and a binary search. No extra triangles, vertex attributes, textures, render passes or dependencies. The regular fragment path does not search the palette when disabled; benchmark CSVs record whether layer colors are active.
+- Initial scope: fixed-height, global filament changes with a common initial filament and identical schedules across all populated plates. Up to 64 color bands. Painted/mixed-material projects, different per-plate schedules, variable layer-height/range metadata and rafts are not recolored. Unsupported metadata never prevents viewing the original mesh. Raw G-code is not interpreted and no optical transmission or color mixing is simulated.
+- Adds regression tests for two-plate schedules, event-color precedence, first-layer and exact boundary handling, and invalid or ambiguous schedules.
 
 ## v0.4.9 — MakerWorld public model ID resolution
 

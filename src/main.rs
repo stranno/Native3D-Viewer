@@ -282,6 +282,7 @@ impl Viewer {
                     }
                     self.optimized_mesh_count=loaded.optimized.iter().filter(|&&b|b).count();
                     self.metric_model = loaded.project.is_some() || m.name.to_ascii_lowercase().ends_with(".step") || m.name.to_ascii_lowercase().ends_with(".stp");
+                    self.gpu.set_layer_colors(loaded.project.as_ref().and_then(|p|p.layer_colors.as_ref()));
                     self.project = loaded.project;
                     self.project_ui = Default::default();
                     self.import_ms = loaded.ms;
@@ -396,6 +397,9 @@ impl Viewer {
             self.gpu.vertex_stride(), self.gpu.draw_batches(), self.gpu.spatial_batches(), self.optimized_mesh_count, self.gpu.spatial_culling, self.cam.ortho,
             summary
         );
+        if let Some(header)=csv.find("frame,interval_ms,cpu_submit_ms\n") {
+            csv.insert_str(header,&format!("# layer_colors: {}\n",self.gpu.use_layer_colors && matches!(self.mode,0|1|5)));
+        }
         if self.mode == 5 {
             let relief = self.gpu.relief;
             if let Some(header) = csv.find("frame,interval_ms,cpu_submit_ms\n") {
@@ -643,6 +647,28 @@ impl eframe::App for Viewer {
                 }
                 ui.separator();
                 ui.add_enabled_ui(!locked, |ui| {
+                    if let Some(project)=&self.project {
+                        if let Some(colors)=&project.layer_colors {
+                            ui.label("Color source");
+                            let before=self.gpu.use_layer_colors;
+                            ui.horizontal(|ui|{
+                                ui.selectable_value(&mut self.gpu.use_layer_colors,false,"Model");
+                                ui.selectable_value(&mut self.gpu.use_layer_colors,true,"Layer colors");
+                            });
+                            if before!=self.gpu.use_layer_colors {self.dirty=true;}
+                            ui.collapsing(format!("{} color bands / {} plate(s)",colors.bands.len(),colors.plate_count),|ui|{
+                                for b in &colors.bands {ui.horizontal(|ui|{
+                                    let (rect,_)=ui.allocate_exact_size(egui::vec2(16.,16.),egui::Sense::hover());
+                                    ui.painter().rect_filled(rect,2.,egui::Color32::from_rgb(b.color[0],b.color[1],b.color[2]));
+                                    ui.label(format!("{:.3} mm | filament {} | #{:02X}{:02X}{:02X}",b.start_mm,b.slot,b.color[0],b.color[1],b.color[2]));
+                                });}
+                                ui.small("Opaque filament colors; boundaries are layer bottoms. No optical mixing.");
+                            });
+                            if !matches!(self.mode,0|1|5) {ui.small("Layer colors are shown in Lit, Unlit and Relief.");}
+                        } else if let Some(note)=&project.layer_color_note {
+                            ui.small(note);
+                        }
+                    }
                     if ui
                         .add(
                             egui::Slider::new(&mut self.render_scale, 0.5..=1.0)

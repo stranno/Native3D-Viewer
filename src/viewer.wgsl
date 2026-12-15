@@ -1,6 +1,20 @@
 struct Camera { view_proj: mat4x4<f32>, eye: vec4<f32>, options: vec4<f32>, relief: vec4<f32>, relief_half: vec4<f32>, }
 struct Material { color: vec4<f32>, params: vec4<f32>, }
 @group(0) @binding(0) var<uniform> camera: Camera;
+struct LayerPalette { bands: array<vec4<f32>,64>, }
+@group(0) @binding(1) var<uniform> layer_palette: LayerPalette;
+// Binary search the physical-height bands using interpolated position.
+// A uniform branch keeps the original shading path when disabled.
+fn layer_rgb(y:f32,count:u32)->vec3<f32> {
+    var lo=0u;
+    var hi=min(count,64u);
+    loop {
+        if hi-lo<=1u {break;}
+        let mid=(lo+hi)/2u;
+        if y>layer_palette.bands[mid].w {lo=mid;} else {hi=mid;}
+    }
+    return layer_palette.bands[lo].xyz;
+}
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var tex_sampler: sampler;
 @group(1) @binding(2) var<uniform> material: Material;
@@ -35,8 +49,11 @@ fn linear_rgb(c:vec3<f32>)->vec3<f32> {
 fn srgb(c:vec3<f32>)->vec3<f32> { let x=max(c,vec3(0.0)); return select(12.92*x,1.055*pow(x,vec3(1.0/2.4))-0.055,x>vec3(0.0031308)); }
 @fragment fn fs_main(v:Out,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {
     let sampled=textureSample(tex,tex_sampler,v.uv);
-    let base=sampled*material.color*v.color;
+    var base=sampled*material.color*v.color;
     let mode=u32(camera.options.x); let alpha_mode=u32(material.params.x);
+    if camera.options.z>1.0 && (mode==0u || mode==1u || mode==5u) {
+        base=vec4(layer_rgb(v.p.y,u32(camera.options.z)),1.0);
+    }
     var a=1.0;
     if alpha_mode==1u && base.a<camera.options.y*material.params.y {discard;}
     if alpha_mode==2u {a=base.a; if a<0.003 {discard;}}
