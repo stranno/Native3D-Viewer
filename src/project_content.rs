@@ -18,18 +18,31 @@ fn numeric_id(s:&str)->Option<u64>{
     let s=s.trim();if s.is_empty()||!s.bytes().all(|b|b.is_ascii_digit()){return None}
     s.parse::<u64>().ok().filter(|&v|v>0)
 }
+// A DSM reference encodes a public numeric model ID. Do not interpret
+// arbitrary alphanumeric cloud IDs or profile IDs as public model IDs.
+fn dsm_id(s:&str)->Option<u64>{
+    let s=s.trim();
+    if s.get(..3).is_some_and(|p|p.eq_ignore_ascii_case("DSM")){numeric_id(&s[3..])}else{None}
+}
+fn cover_dsm_id(s:&str)->Option<u64>{
+    let decoded=decode(s);
+    // MakerWorld CDN path: /makerworld/model/DSM000.../...
+    let (_,tail)=decoded.split_once("/makerworld/model/")?;
+    dsm_id(tail.split(['/', '?', '#']).next()?)
+}
 pub fn model_url(data:&BTreeMap<String,String>)->Option<String>{
     for key in ["MakerWorldURL","ModelURL","DesignURL","SourceURL","Website","URL","Origin","Source"]{
         if let Some(url)=metadata(data,key).and_then(http_url){return Some(url)}
     }
-    // MakerWorld packages commonly use a DSM-prefixed numeric design ID.
-    // Opaque cloud IDs cannot be resolved offline; never guess a slug.
+    // Check aliases independently: an opaque DesignId must not hide a
+    // usable DesignModelId or model_id.
+    let keys=["DesignId","DesignModelId","model_id"];
     let from_makerworld=metadata(data,"Origin").is_some_and(|s|s.to_ascii_lowercase().contains("makerworld"));
-    let id=metadata(data,"DesignId").or_else(||metadata(data,"DesignModelId")).and_then(|v|v.trim().strip_prefix("DSM").and_then(numeric_id))
-        .or_else(||metadata(data,"model_id").and_then(|v|v.trim().strip_prefix("DSM").and_then(numeric_id)))
-        .or_else(||if from_makerworld {metadata(data,"DesignId").and_then(numeric_id).or_else(||metadata(data,"model_id").and_then(numeric_id))}else{None});
+    let id=keys.iter().find_map(|key|metadata(data,key).and_then(dsm_id))
+        .or_else(||["DesignerCover","ProfileCover","Description","ProfileDescription"].iter().find_map(|key|metadata(data,key).and_then(cover_dsm_id)))
+        .or_else(||if from_makerworld {keys.iter().find_map(|key|metadata(data,key).and_then(numeric_id))}else{None});
     id.map(|id|{
-        let cn=metadata(data,"Region").is_some_and(|s|s.trim().eq_ignore_ascii_case("CN"));
+        let cn=["Region","DesignRegion"].iter().any(|key|metadata(data,key).is_some_and(|s|s.trim().eq_ignore_ascii_case("CN")));
         format!("https://{}/models/{id}",if cn{"makerworld.com.cn"}else{"makerworld.com/en"})
     })
 }
@@ -132,5 +145,16 @@ mod tests{
     #[test]fn paragraph_wrapped_list_items(){assert_eq!(description("<ol><li><p>First</p></li><li><p>Second</p></li></ol>"),"1. First\n2. Second");}
     #[test]fn html_ignores_scripts(){assert_eq!(description("<p>A</p><script>window.alert(1)</script><p>B</p>"),"A\n\nB");}
     #[test]fn gallery_excludes_generated_assets(){assert_eq!(picture_group("Auxiliaries/Model Pictures/a.jpg"),Some(0));assert_eq!(picture_group("Auxiliaries/Profile Pictures/b.PNG"),Some(1));for s in ["Metadata/plate_1.png","Auxiliaries/.thumbnails/thumbnail_3mf.png","Auxiliaries/Assembly Guide/a.jpg","Auxiliaries/Model Pictures/../x.png"]{assert_eq!(picture_group(s),None);}}
+    #[test]fn source_link_aliases_and_cover_paths(){
+        let mut m=BTreeMap::new();
+        m.insert("DesignId".into(),"opaque-cloud-id".into());
+        m.insert("DesignModelId".into(),"DSM000456".into());
+        assert_eq!(model_url(&m).as_deref(),Some("https://makerworld.com/en/models/456"));
+        m.remove("DesignModelId");
+        assert!(model_url(&m).is_none());
+        m.insert("DesignerCover".into(),"https://makerworld.bblmw.com/makerworld/model/DSM000789/photo.jpg".into());
+        m.insert("DesignRegion".into(),"CN".into());
+        assert_eq!(model_url(&m).as_deref(),Some("https://makerworld.com.cn/models/789"));
+    }
     #[test]fn source_links_are_explicit_or_dsm(){let mut m=BTreeMap::new();m.insert("DesignId".into(),"DSM000123".into());assert_eq!(model_url(&m).as_deref(),Some("https://makerworld.com/en/models/123"));m.insert("Origin".into(),"https://www.printables.com/model/42".into());assert_eq!(model_url(&m).as_deref(),Some("https://www.printables.com/model/42"));m.clear();m.insert("Origin".into(),"file:///C:/test".into());assert!(model_url(&m).is_none());}
 }

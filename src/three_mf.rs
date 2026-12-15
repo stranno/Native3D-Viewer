@@ -9,7 +9,10 @@ use zip::ZipArchive;
 
 type Color = [u8;4];
 const NEUTRAL: Color = [190,195,205,255];
-const MAX_ENTRY:u64 = 256*1024*1024;
+const MIB:u64 = 1024*1024;
+const MAX_ENTRY:u64 = 256*MIB; // Non-geometry metadata and relationships.
+const MAX_MODEL_ENTRY:u64 = 1024*MIB;
+const MAX_MODEL_TOTAL:u64 = 2048*MIB;
 const MAX_TRIANGLES:usize = 12_000_000;
 
 #[derive(Default)]
@@ -65,14 +68,24 @@ fn package_path(base:&str, target:&str)->Result<String> {
     for p in joined.split('/') {match p {""|"."=>{},".."=>{if parts.pop().is_none(){bail!("Invalid 3MF package path");}},_=>parts.push(p)}}
     Ok(parts.join("/"))
 }
-fn read_entry(z:&mut ZipArchive<File>, path:&str)->Result<Option<Vec<u8>>> {
+fn check_entry_size(path:&str,size:u64,limit:u64)->Result<()> {
+    if size>limit {bail!("3MF entry exceeds size limit: {path} ({:.1} MiB; limit {:.1} MiB)",size as f64/MIB as f64,limit as f64/MIB as f64);}
+    Ok(())
+}
+fn read_entry_limited(z:&mut ZipArchive<File>, path:&str, limit:u64)->Result<Option<Vec<u8>>> {
     let mut f=match z.by_name(path) {Ok(f)=>f,Err(zip::result::ZipError::FileNotFound)=>return Ok(None),Err(e)=>return Err(e.into())};
-    if f.size()>MAX_ENTRY {bail!("3MF entry exceeds 256 MiB: {path}");}
+    check_entry_size(path,f.size(),limit)?;
     let mut data=Vec::new();
-    (&mut f).take(MAX_ENTRY+1).read_to_end(&mut data)?;
-    if data.len() as u64>MAX_ENTRY {bail!("3MF entry exceeds size limit");}
+    // Reserve the advertised size fallibly and still bound the actual decompression.
+    data.try_reserve_exact(f.size() as usize).with_context(||format!("Insufficient memory for 3MF entry {path}"))?;
+    (&mut f).take(limit+1).read_to_end(&mut data)?;
+    check_entry_size(path,data.len() as u64,limit)?;
     Ok(Some(data))
 }
+fn read_entry(z:&mut ZipArchive<File>, path:&str)->Result<Option<Vec<u8>>> {
+    read_entry_limited(z,path,MAX_ENTRY)
+}
+
 fn matrix(value:Option<&str>, unit:f32)->Result<Mat4> {
     let Some(s)=value else{return Ok(Mat4::IDENTITY)};
     let a:Vec<f32>=s.split_whitespace().map(str::parse::<f32>).collect::<std::result::Result<_,_>>()?;
@@ -381,12 +394,13 @@ pub fn load(path:&Path)->Result<(Model,Project)> {
             }
         }
     }
-    let mut parts=HashMap::new();let mut todo=vec![root.clone()];let mut bytes_total=0usize;
+    let mut parts=HashMap::new();let mut todo=vec![root.clone()];let mut bytes_total=0u64;
     while let Some(p)=todo.pop() {
         if parts.contains_key(&p){continue;}
         if parts.len()>=1024{bail!("Too many 3MF model parts");}
-        let data=read_entry(&mut z,&p)?.with_context(||format!("3MF model part not found: {p}"))?;
-        bytes_total+=data.len();if bytes_total>512*1024*1024{bail!("3MF model data exceeds 512 MiB");}
+        let remaining=MAX_MODEL_TOTAL.saturating_sub(bytes_total);
+        let data=read_entry_limited(&mut z,&p,MAX_MODEL_ENTRY.min(remaining))?.with_context(||format!("3MF model part not found: {p}"))?;
+        bytes_total+=data.len() as u64;
         let parsed=parse_part(&data,&p).with_context(||format!("Reading {p}"))?;
         for r in parsed.build.iter().chain(parsed.objects.values().flat_map(|o|o.components.iter())) {if r.path!=p {todo.push(r.path.clone());}}
         parts.insert(p,parsed);
@@ -425,6 +439,12 @@ pub fn load(path:&Path)->Result<(Model,Project)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn geometry_entry_budget_is_separate_from_metadata(){
+        assert!(check_entry_size("3D/3dmodel.model",300*MIB,MAX_MODEL_ENTRY).is_ok());
+        assert!(check_entry_size("Metadata/project_settings.config",300*MIB,MAX_ENTRY).is_err());
+        assert!(check_entry_size("3D/3dmodel.model",MAX_MODEL_ENTRY+1,MAX_MODEL_ENTRY).is_err());
+        assert!(check_entry_size("3D/Objects/part.model",20*MIB,10*MIB).is_err());
+    }
     #[test] fn paint_states_and_splits(){
         let p=[Vec3::ZERO,Vec3::X,Vec3::Y];
         for (s,n) in [("0",0),("4",1),("8",2),("0C",3),("1C",4),("0FC",18)] {assert_eq!(paint_decode(s,p).unwrap()[0].1,n);}

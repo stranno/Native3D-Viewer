@@ -120,7 +120,7 @@ impl ProjectUi {
                             ui.add_space(8.);
                             let title=metadata(&p.metadata,"Title").or_else(||metadata(&p.metadata,"ProfileTitle")).unwrap_or("Untitled project");
                             let title=html_escape::decode_html_entities(title);
-                            if let Some(url)=url{ui.hyperlink_to(egui::RichText::new(title.as_ref()).heading(),url.as_str()).on_hover_text(url.as_str());}else{ui.heading(title.as_ref());}
+                            if let Some(url)=url{ui.hyperlink_to(egui::RichText::new(title.as_ref()).heading(),url.as_str()).on_hover_text(url.as_str());}else{ui.heading(title.as_ref()).on_hover_text("No public model URL could be resolved from the embedded metadata. No online lookup is performed.");}
                             if let Some(author)=metadata(&p.metadata,"Designer"){ui.label(html_escape::decode_html_entities(author).as_ref());}
                             if !desc.is_empty(){ui.separator();ui.heading("Description");show_description(ui,desc);}
                             if metadata(&p.metadata,"ProfileTitle").is_some()||!profile_desc.is_empty()||!p.profile_pictures.is_empty(){
