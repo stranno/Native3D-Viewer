@@ -15,6 +15,23 @@ struct In3mf { @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(3
     o.clip=camera.view_proj*vec4(v.p,1.0); o.p=v.p; o.n=v.n;
     o.uv=vec2(0.0); o.color=vec4(v.rgb,1.0); return o;
 }
+// Optional compact palette path: decode before interpolation in linear space.
+struct InPacked { @location(0) p:vec3<f32>, @location(1) oct:vec2<f32>, @location(3) rgba:vec4<f32>, }
+fn decode_oct(e:vec2<f32>)->vec3<f32> {
+    var n=vec3(e,1.0-abs(e.x)-abs(e.y));
+    if n.z<0.0 {
+        n=vec3((vec2(1.0)-abs(e.yx))*select(vec2(-1.0),vec2(1.0),e>=vec2(0.0)),n.z);
+    }
+    return normalize(n);
+}
+fn linear_rgb(c:vec3<f32>)->vec3<f32> {
+    return select(c/12.92,pow((c+vec3(0.055))/1.055,vec3(2.4)),c>vec3(0.04045));
+}
+@vertex fn vs_3mf_packed(v:InPacked)->Out {
+    var o:Out;
+    o.clip=camera.view_proj*vec4(v.p,1.0);o.p=v.p;o.n=select(vec3(0.0),decode_oct(v.oct),v.rgba.a>0.5);
+    o.uv=vec2(0.0);o.color=vec4(linear_rgb(v.rgba.rgb),1.0);return o;
+}
 fn srgb(c:vec3<f32>)->vec3<f32> { let x=max(c,vec3(0.0)); return select(12.92*x,1.055*pow(x,vec3(1.0/2.4))-0.055,x>vec3(0.0031308)); }
 @fragment fn fs_main(v:Out,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {
     let sampled=textureSample(tex,tex_sampler,v.uv);

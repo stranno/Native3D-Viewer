@@ -1,4 +1,5 @@
 use crate::model::{Model, Vertex};
+use crate::geometry::{self, DrawRange, Frustum};
 use bytemuck::{Pod, Zeroable};
 use eframe::{egui, egui_wgpu, wgpu as w};
 use glam::{Mat4, Vec3};
@@ -21,6 +22,35 @@ struct Compact3mfVertex {
 impl From<&Vertex> for Compact3mfVertex {
     fn from(v:&Vertex)->Self {
         Self{p:v.p,n:v.n,rgb:[v.color[0],v.color[1],v.color[2]]}
+    }
+}
+// Optional 20-byte layout: full-precision position, octahedral SNORM16
+// normal, original 8-bit sRGB palette. Non-palette/invalid data uses 36 B.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Packed3mfVertex { p:[f32;3], oct:[i16;2], rgba:[u8;4] }
+fn srgb_table()->&'static [f32;256] {
+    static LUT:std::sync::OnceLock<[f32;256]>=std::sync::OnceLock::new();
+    LUT.get_or_init(||std::array::from_fn(|i|{let x=i as f32/255.; if x<=0.04045 {x/12.92}else{((x+0.055)/1.055).powf(2.4)}}))
+}
+fn palette_channel(c:f32)->Option<u8>{
+    if !c.is_finite() || !(0.0..=1.0).contains(&c){return None}
+    let t=srgb_table();let i=t.partition_point(|&x|x<c).min(255);
+    let j=if i>0 && (t[i-1]-c).abs()<(t[i]-c).abs(){i-1}else{i};
+    ((t[j]-c).abs()<=2e-6).then_some(j as u8)
+}
+impl Packed3mfVertex {
+    fn try_from_vertex(v:&Vertex)->Option<Self>{
+        let n=Vec3::from(v.n);let len=n.length();
+        if !len.is_finite(){return None}
+        let rgb=[palette_channel(v.color[0])?,palette_channel(v.color[1])?,palette_channel(v.color[2])?];
+        // Preserve zero normals (degenerate faces) with the spare palette byte.
+        if n==Vec3::ZERO{return Some(Self{p:v.p,oct:[0,0],rgba:[rgb[0],rgb[1],rgb[2],0]})}
+        if (len-1.).abs()>1e-4{return None}
+        let n=n/(n.x.abs()+n.y.abs()+n.z.abs());
+        let (mut x,mut y)=(n.x,n.y);
+        if n.z<0. {x=(1.-n.y.abs())*if n.x<0. {-1.}else{1.};y=(1.-n.x.abs())*if n.y<0. {-1.}else{1.};}
+        Some(Self{p:v.p,oct:[(x.clamp(-1.,1.)*32767.).round() as i16,(y.clamp(-1.,1.)*32767.).round() as i16],rgba:[rgb[0],rgb[1],rgb[2],255]})
     }
 }
 fn can_compact_3mf(model:&Model, is_3mf:bool)->bool {
@@ -109,6 +139,38 @@ impl Camera {
         let s = self.view_scale() * 0.83 / viewport_height.max(1.);
         self.target += (-right * dx + up * dy) * s;
     }
+    /// Fit in camera space, preserving orientation and projection. 90% of
+    /// NDC width/height is usable: at least 5% margin on each side.
+    pub fn fit_points(&mut self, points:&[Vec3], aspect:f32) {
+        if points.is_empty() || !aspect.is_finite() || aspect<=0. {return}
+        let f=self.direction().normalize(); let r=Vec3::Y.cross(f).normalize();let u=f.cross(r);
+        let mut lo=Vec3::splat(f32::INFINITY); let mut hi=Vec3::splat(f32::NEG_INFINITY);
+        let coords:Vec<Vec3>=points.iter().map(|p|Vec3::new(p.dot(r),p.dot(u),p.dot(f))).collect();
+        for p in &coords {lo=lo.min(*p);hi=hi.max(*p);}
+        if !lo.is_finite() || !hi.is_finite(){return}
+        let z=(lo.z+hi.z)*0.5;
+        let distance=Self::HOME_DISTANCE.max(1.05-z).max(hi.z-z+0.01);
+        let margin=0.90;
+        // For each axis, find the smallest projected half-angle whose
+        // allowed target-center intervals intersect at every point.
+        let solve=|axis:usize, aspect_axis:f32| {
+            let mid=(lo[axis]+hi[axis])*0.5;
+            if self.ortho {return (mid,((hi[axis]-lo[axis])*0.5)/(distance*aspect_axis*margin));}
+            let interval=|t:f32|{
+                let mut a=f32::NEG_INFINITY;let mut b=f32::INFINITY;
+                for p in &coords {let half=t*aspect_axis*margin*(distance+z-p.z);a=a.max(p[axis]-half);b=b.min(p[axis]+half);}
+                (a,b)
+            };
+            let mut upper=coords.iter().map(|p|(p[axis]-mid).abs()/(aspect_axis*margin*(distance+z-p.z))).fold(0.0_f32,f32::max)+1e-7;
+            let mut lower=0.;for _ in 0..28 {let t=(lower+upper)*0.5;let (a,b)=interval(t);if a<=b {upper=t}else{lower=t}}
+            let (a,b)=interval(upper);((a+b)*0.5,upper)
+        };
+        let (x,tx)=solve(0,aspect);let (y,ty)=solve(1,1.0);
+        let tan_home=22.5_f32.to_radians().tan();
+        let scale=(distance*tx.max(ty)/tan_home).clamp(Self::MIN_SCALE,250.);
+        self.target=r*x+u*y+f*z;
+        self.distance=distance;self.lens_zoom=distance/scale;
+    }
     fn uniform(&self, aspect: f32, mode: u32, cutoff: f32) -> CameraUniform {
         let eye = self.eye();
         let view = Mat4::look_at_rh(eye, self.target, Vec3::Y);
@@ -194,7 +256,9 @@ fn for_each_mesh_batch(
 struct GpuMesh {
     v: w::Buffer,
     i: w::Buffer,
-    count: u32,
+    ranges: Vec<DrawRange>,
+    fit_points: Vec<Vec3>,
+    spatial: bool,
     material: usize,
     source_mesh: usize,
     center: Vec3,
@@ -220,6 +284,9 @@ pub struct Gpu {
     opaque: w::RenderPipeline,
     opaque_3mf: w::RenderPipeline,
     compact_3mf: bool,
+    packed_3mf: bool,
+    opaque_packed: w::RenderPipeline,
+    pub spatial_culling: bool,
     blend: w::RenderPipeline,
     samplers: [w::Sampler; 2],
     meshes: Vec<GpuMesh>,
@@ -232,10 +299,14 @@ fn pipeline(
     shader: &w::ShaderModule,
     blend: bool,
     compact_3mf: bool,
+    packed_3mf: bool,
 ) -> w::RenderPipeline {
     let full_attrs = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4];
     let compact_attrs = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,3=>Float32x3];
-    let (attrs,stride,entry)=if compact_3mf {
+    let packed_attrs = w::vertex_attr_array![0=>Float32x3,1=>Snorm16x2,3=>Unorm8x4];
+    let (attrs,stride,entry)=if packed_3mf {
+        (&packed_attrs[..],std::mem::size_of::<Packed3mfVertex>() as u64,"vs_3mf_packed")
+    } else if compact_3mf {
         (&compact_attrs[..],std::mem::size_of::<Compact3mfVertex>() as u64,"vs_3mf")
     } else {
         (&full_attrs[..],std::mem::size_of::<Vertex>() as u64,"vs_main")
@@ -357,9 +428,10 @@ impl Gpu {
             label: Some("viewer WGSL"),
             source: w::ShaderSource::Wgsl(include_str!("viewer.wgsl").into()),
         });
-        let opaque = pipeline(d, &pl, &shader, false, false);
-        let opaque_3mf = pipeline(d, &pl, &shader, false, true);
-        let blend = pipeline(d, &pl, &shader, true, false);
+        let opaque = pipeline(d, &pl, &shader, false, false, false);
+        let opaque_packed = pipeline(d, &pl, &shader, false, false, true);
+        let opaque_3mf = pipeline(d, &pl, &shader, false, true, false);
+        let blend = pipeline(d, &pl, &shader, true, false, false);
         let samplers = [
             make_sampler(d, w::FilterMode::Linear),
             make_sampler(d, w::FilterMode::Nearest),
@@ -374,6 +446,7 @@ impl Gpu {
             opaque,
             opaque_3mf,
             compact_3mf: false,
+            packed_3mf: false, opaque_packed, spatial_culling:true,
             blend,
             samplers,
             meshes: vec![],
@@ -439,11 +512,17 @@ impl Gpu {
     pub fn size(&self) -> [u32; 2] {
         self.target.as_ref().map(|t| t.size).unwrap_or([0, 0])
     }
-    pub fn draw_batches(&self) -> usize { self.meshes.len() }
-    pub fn vertex_stride(&self) -> usize { if self.compact_3mf { std::mem::size_of::<Compact3mfVertex>() } else { std::mem::size_of::<Vertex>() } }
-    pub fn upload(&mut self, model: &Model, is_3mf: bool) -> anyhow::Result<()> {
+    pub fn draw_batches(&self) -> usize { self.meshes.iter().map(|m|m.ranges.len()).sum() }
+    pub fn spatial_batches(&self) -> usize { self.meshes.iter().filter(|m|m.spatial).map(|m|m.ranges.len()).sum() }
+    pub fn fit(&self, cam:&mut Camera, visible:&[bool], aspect:f32) {
+        let points:Vec<Vec3>=self.meshes.iter().filter(|m|visible.get(m.source_mesh).copied().unwrap_or(true)).flat_map(|m|m.fit_points.iter().copied()).collect();
+        cam.fit_points(&points,aspect);
+    }
+    pub fn vertex_stride(&self) -> usize { if self.packed_3mf {std::mem::size_of::<Packed3mfVertex>()} else if self.compact_3mf { std::mem::size_of::<Compact3mfVertex>() } else { std::mem::size_of::<Vertex>() } }
+    pub fn upload(&mut self, model: &Model, is_3mf: bool, packed_requested:bool, optimized:&[bool]) -> anyhow::Result<()> {
         let compact_3mf=can_compact_3mf(model,is_3mf);
-        let stride=if compact_3mf {std::mem::size_of::<Compact3mfVertex>() as u64} else {std::mem::size_of::<Vertex>() as u64};
+        let packed_3mf=compact_3mf && packed_requested && model.meshes.iter().all(|m|m.vertices.iter().all(|v|Packed3mfVertex::try_from_vertex(v).is_some()));
+        let stride=if packed_3mf {20} else if compact_3mf {std::mem::size_of::<Compact3mfVertex>() as u64} else {std::mem::size_of::<Vertex>() as u64};
         let d = &self.rs.device;
         let q = &self.rs.queue;
         let limits = d.limits();
@@ -560,8 +639,14 @@ impl Gpu {
             // Every batch of the original mesh uses the same sorting center,
             // material and visibility flag. Stable alpha sorting retains order.
             let center = (lo + hi) * 0.5;
+            let spatial=optimized.get(source_mesh).copied().unwrap_or(false);
+            // Validate before bounds calculation, including the original fast path.
+            if m.indices.iter().any(|&i|i as usize>=m.vertices.len()) {anyhow::bail!("Invalid mesh index");}
             for_each_mesh_batch(&m.vertices, &m.indices, limits.max_buffer_size, stride, |vertices, indices| {
-                let v = if compact_3mf {
+                let v = if packed_3mf {
+                    let packed:Vec<Packed3mfVertex>=vertices.iter().map(|v|Packed3mfVertex::try_from_vertex(v).expect("validated packed vertex")).collect();
+                    d.create_buffer_init(&w::util::BufferInitDescriptor {label:Some(&m.name),contents:bytemuck::cast_slice(&packed),usage:w::BufferUsages::VERTEX})
+                } else if compact_3mf {
                     let packed:Vec<Compact3mfVertex>=vertices.iter().map(Compact3mfVertex::from).collect();
                     d.create_buffer_init(&w::util::BufferInitDescriptor {
                         label: Some(&m.name),
@@ -581,10 +666,13 @@ impl Gpu {
                     usage: w::BufferUsages::INDEX,
                 });
                 bytes += v.size() + i.size();
+                let ranges=geometry::ranges(vertices,indices,spatial);
+                let fit_points=if vertices.len()<=2048 {
+                    let mut used=vec![false;vertices.len()];for &j in indices{used[j as usize]=true;}
+                    vertices.iter().zip(used).filter_map(|(v,yes)|yes.then_some(Vec3::from(v.p))).collect()
+                } else {indices.chunks(8192*3).flat_map(|chunk|geometry::Bounds::from_indices(vertices,chunk).corners()).collect()};
                 meshes.push(GpuMesh {
-                    v,
-                    i,
-                    count: indices.len() as u32,
+                    v, i, ranges, fit_points, spatial,
                     material: m.material,
                     source_mesh,
                     center,
@@ -594,6 +682,7 @@ impl Gpu {
         self.meshes = meshes;
         self.materials = materials;
         self.compact_3mf = compact_3mf;
+        self.packed_3mf = packed_3mf;
         self.bytes = bytes;
         Ok(())
     }
@@ -641,7 +730,8 @@ impl Gpu {
             p.set_scissor_rect(x, y, w, h);
         }
         p.set_bind_group(0, &self.camera_bind, &[]);
-        p.set_pipeline(if self.compact_3mf { &self.opaque_3mf } else { &self.opaque });
+        p.set_pipeline(if self.packed_3mf {&self.opaque_packed} else if self.compact_3mf { &self.opaque_3mf } else { &self.opaque });
+        let frustum=Frustum::new(Mat4::from_cols_array_2d(&u.vp));
         let mut transparent = Vec::new();
         let eye = cam.eye();
         for (i, m) in self.meshes.iter().enumerate() {
@@ -656,7 +746,19 @@ impl Gpu {
             p.set_bind_group(1, &mat.bind[nearest as usize], &[]);
             p.set_vertex_buffer(0, m.v.slice(..));
             p.set_index_buffer(m.i.slice(..), w::IndexFormat::Uint32);
-            p.draw_indexed(0..m.count, 0, 0..1);
+            // Adjacent visible blocks share a single draw. When the whole
+            // mesh is visible, retain the original one-draw-per-buffer path.
+            if !self.spatial_culling || !m.spatial {
+                if let Some(last)=m.ranges.last(){p.draw_indexed(0..last.indices.end,0,0..1);}
+            } else {
+                let mut run:Option<std::ops::Range<u32>>=None;
+                for range in &m.ranges {
+                    if frustum.intersects(range.bounds) {
+                        if let Some(r)=&mut run {r.end=range.indices.end;}else{run=Some(range.indices.clone());}
+                    } else if let Some(r)=run.take(){p.draw_indexed(r,0,0..1);}
+                }
+                if let Some(r)=run {p.draw_indexed(r,0,0..1);}
+            }
         }
         transparent.sort_by(|a, b| b.1.total_cmp(&a.1));
         p.set_pipeline(&self.blend);
@@ -666,7 +768,7 @@ impl Gpu {
             p.set_bind_group(1, &mat.bind[nearest as usize], &[]);
             p.set_vertex_buffer(0, m.v.slice(..));
             p.set_index_buffer(m.i.slice(..), w::IndexFormat::Uint32);
-            p.draw_indexed(0..m.count, 0, 0..1);
+            for range in &m.ranges {p.draw_indexed(range.indices.clone(), 0, 0..1);}
         }
     }
     pub fn render(
@@ -876,6 +978,33 @@ mod camera_tests {
         assert_eq!(cam.uniform(aspect, 0, 1.0).vp, old.to_cols_array_2d());
     }
 
+    #[test]
+    fn fit_preserves_orientation_and_fills_limiting_axis() {
+        let points=[Vec3::new(-0.7,-0.05,0.2),Vec3::new(0.5,0.08,-0.1),Vec3::new(0.4,-0.2,0.1),Vec3::new(-0.3,0.3,0.0)];
+        for ortho in [false,true] {for aspect in [0.55,1.0,1.77,3.0] {
+            let mut cam=Camera{yaw:1.2,pitch:-0.35,ortho,..Default::default()};
+            cam.fit_points(&points,aspect);cam.protect_geometry();
+            assert_eq!(cam.yaw,1.2);assert_eq!(cam.pitch,-0.35);assert_eq!(cam.ortho,ortho);
+            let vp=Mat4::from_cols_array_2d(&cam.uniform(aspect,0,1.).vp);
+            let mut max_extent=0.0_f32;
+            for point in points {let clip=vp*point.extend(1.);assert!(clip.w>0.);let p=clip/clip.w;assert!(p.z>=0.&&p.z<=1.);max_extent=max_extent.max(p.x.abs()).max(p.y.abs());}
+            assert!((0.895..=0.901).contains(&max_extent),"fit extent {max_extent}");
+        }}
+    }
+    #[test]
+    fn fit_only_uses_supplied_visible_points_and_empty_is_noop(){
+        let points=[Vec3::new(0.6,0.1,0.),Vec3::new(0.8,0.2,0.)];let mut cam=Camera::default();cam.fit_points(&points,1.5);
+        assert!(cam.target.x>0.5);let prior=cam;cam.fit_points(&[],1.5);assert_eq!(cam.target,prior.target);assert_eq!(cam.lens_zoom,prior.lens_zoom);
+    }
+    #[test]
+    fn packed_layout_roundtrips_palette_and_handles_zero_normals(){
+        assert_eq!(std::mem::size_of::<Packed3mfVertex>(),20);
+        for (i,&linear) in srgb_table().iter().enumerate(){assert_eq!(palette_channel(linear),Some(i as u8));}
+        let mut v=Vertex{p:[0.123,-0.4,0.8],n:[0.,0.,-1.],uv:[0.;2],color:[srgb_table()[10],srgb_table()[120],srgb_table()[250],1.]};
+        let p=Packed3mfVertex::try_from_vertex(&v).unwrap();assert_eq!(p.p,v.p);assert_eq!(p.rgba,[10,120,250,255]);assert_eq!(p.oct,[32767,32767]);
+        v.n=[0.;3];assert_eq!(Packed3mfVertex::try_from_vertex(&v).unwrap().rgba[3],0);
+        v.color[0]=0.123456;assert!(Packed3mfVertex::try_from_vertex(&v).is_none());
+    }
     #[test]
     fn close_projection_is_finite_in_both_modes() {
         let mut cam = Camera::default();

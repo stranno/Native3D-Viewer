@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod capture;
 mod gpu;
+mod geometry;
 mod model;
 mod step;
 mod three_mf;
@@ -19,6 +20,7 @@ use std::{
 struct Loaded {
     model: model::Model,
     project: Option<three_mf::Project>,
+    optimized: Vec<bool>,
     ms: f64,
 }
 struct Bench {
@@ -46,6 +48,9 @@ struct ViewerSettings {
     spin: bool,
     transparent_capture: bool,
     dolly_zoom: bool,
+    optimize_meshes: bool,
+    spatial_culling: bool,
+    packed_3mf: bool,
 }
 
 impl Default for ViewerSettings {
@@ -62,6 +67,9 @@ impl Default for ViewerSettings {
             spin: false,
             transparent_capture: true,
             dolly_zoom: false,
+            optimize_meshes: true,
+            spatial_culling: true,
+            packed_3mf: false,
         }
     }
 }
@@ -137,6 +145,8 @@ struct Viewer {
     project: Option<three_mf::Project>,
     project_ui: project_ui::ProjectUi,
     metric_model: bool,
+    fit_pending: bool,
+    optimized_mesh_count: usize,
 }
 const EXTENSIONS: &[&str] = &[
     "obj", "stl", "gltf", "glb", "fbx", "3ds", "dae", "ply", "off", "3mf", "step", "stp", "x",
@@ -190,7 +200,10 @@ impl Viewer {
             project: None,
             project_ui: Default::default(),
             metric_model: false,
+            fit_pending: false,
+            optimized_mesh_count: 0,
         };
+        v.gpu.spatial_culling=v.settings.spatial_culling;
         if let Some(path) = initial {
             v.open(path, &cc.egui_ctx)
         } else {
@@ -202,6 +215,7 @@ impl Viewer {
         &mut self,
         ctx: &egui::Context,
         task: impl FnOnce() -> anyhow::Result<(model::Model, Option<three_mf::Project>)> + Send + 'static,
+        optimize: bool,
     ) {
         let (tx, rx) = mpsc::channel();
         self.loading = Some(rx);
@@ -212,10 +226,9 @@ impl Viewer {
         std::thread::spawn(move || {
             let start = Instant::now();
             let result = task()
-                .map(|(model, project)| Loaded {
-                    model,
-                    project,
-                    ms: start.elapsed().as_secs_f64() * 1000.,
+                .and_then(|(mut model, project)| {
+                    let optimized=if optimize {geometry::optimize_model(&mut model)?} else {vec![false;model.meshes.len()]};
+                    Ok(Loaded {model,project,optimized,ms:start.elapsed().as_secs_f64()*1000.})
                 })
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
@@ -224,17 +237,18 @@ impl Viewer {
     }
     fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
         self.current = Some(path.clone());
+        let optimize=self.settings.optimize_meshes;
         self.launch(ctx, move || {
             match path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
                 "3mf" => three_mf::load(&path).map(|(model, project)| (model, Some(project))),
                 "step" | "stp" => step::load(&path).map(|model| (model, None)),
                 _ => model::load(&path).map(|model| (model, None)),
             }
-        });
+        }, optimize);
     }
     fn demo(&mut self, n: u32, m: u32, ctx: &egui::Context) {
         self.current = None;
-        self.launch(ctx, move || Ok((model::torus(n, m), None)));
+        self.launch(ctx, move || Ok((model::torus(n, m), None)), false);
     }
     fn poll_load(&mut self) {
         let result = match &self.loading {
@@ -254,10 +268,11 @@ impl Viewer {
                 Ok(loaded) => {
                     let start = Instant::now();
                     let m = loaded.model;
-                    if let Err(e) = self.gpu.upload(&m, loaded.project.is_some()) {
+                    if let Err(e) = self.gpu.upload(&m, loaded.project.is_some(), self.settings.packed_3mf, &loaded.optimized) {
                         self.error = Some(e.to_string());
                         return;
                     }
+                    self.optimized_mesh_count=loaded.optimized.iter().filter(|&&b|b).count();
                     self.metric_model = loaded.project.is_some() || m.name.to_ascii_lowercase().ends_with(".step") || m.name.to_ascii_lowercase().ends_with(".stp");
                     self.project = loaded.project;
                     self.project_ui = Default::default();
@@ -288,6 +303,7 @@ impl Viewer {
                         ortho: self.settings.ortho,
                         ..Camera::default()
                     };
+                    self.fit_pending = true;
                     self.dirty = true;
                 }
             }
@@ -327,6 +343,7 @@ impl Viewer {
             ..Camera::default()
         };
         self.visible.fill(true);
+        self.fit_pending = false;
         self.report = None;
         self.bench = Some(Bench {
             start: now,
@@ -356,7 +373,7 @@ impl Viewer {
             times.len()
         );
         let mut csv = format!(
-            "# adapter: {}\n# model: {}\n# viewport: {}x{}\n# triangles: {}\n# vertices: {}\n# mode: {}\n# nearest: {}\n# import_ms: {:.3}\n# upload_cpu_ms: {:.3}\n# asset_gpu_bytes: {}\n# {}\nframe,interval_ms,cpu_submit_ms\n",
+            "# adapter: {}\n# model: {}\n# viewport: {}x{}\n# triangles: {}\n# vertices: {}\n# mode: {}\n# nearest: {}\n# import_ms: {:.3}\n# upload_cpu_ms: {:.3}\n# asset_gpu_bytes: {}\n# gpu_vertex_stride: {}\n# gpu_draw_batches: {}\n# spatial_batches: {}\n# optimized_meshes: {}\n# spatial_culling: {}\n# ortho: {}\n# {}\nframe,interval_ms,cpu_submit_ms\n",
             self.adapter,
             self.title,
             size[0],
@@ -368,6 +385,7 @@ impl Viewer {
             self.import_ms,
             self.upload_ms,
             self.gpu.bytes,
+            self.gpu.vertex_stride(), self.gpu.draw_batches(), self.gpu.spatial_batches(), self.optimized_mesh_count, self.gpu.spatial_culling, self.cam.ortho,
             summary
         );
         for (i, (dt, cpu)) in b.samples.iter().enumerate() {
@@ -456,10 +474,7 @@ impl eframe::App for Viewer {
                 self.open(p, ctx);
             }
             if !self.project_ui.open && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Home)) {
-                self.cam = Camera {
-                    ortho: self.cam.ortho,
-                    ..Camera::default()
-                };
+                self.fit_pending = true;
                 self.dirty = true;
             }
             if !self.project_ui.open && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
@@ -497,10 +512,7 @@ impl eframe::App for Viewer {
                         }
                     }
                     if ui.button("Fit / Home").clicked() {
-                        self.cam = Camera {
-                            ortho: self.cam.ortho,
-                            ..Camera::default()
-                        };
+                        self.fit_pending = true;
                         self.dirty = true;
                     }
                     if ui.checkbox(&mut self.cam.ortho, "Ortho").changed() {
@@ -577,7 +589,7 @@ impl eframe::App for Viewer {
                 ui.label(format!("Draw meshes: {}", self.names.len()));
                 let batches = self.gpu.draw_batches();
                 if batches != self.names.len() {
-                    ui.small(format!("GPU draw batches: {batches}"));
+                    ui.small(format!("GPU draw blocks: {batches}"));
                 }
                 ui.label(format!(
                     "Size: {:.3} x {:.3} x {:.3} ({})",
@@ -649,14 +661,23 @@ impl eframe::App for Viewer {
                         self.mark_settings_dirty();
                         self.dirty = true;
                     }
+                    ui.collapsing("Performance", |ui| {
+                        if ui.checkbox(&mut self.settings.optimize_meshes, "Optimize large opaque meshes").on_hover_text("Spatial grouping and vertex-cache optimization; applies on open/reload.").changed(){self.mark_settings_dirty();}
+                        if ui.checkbox(&mut self.settings.spatial_culling, "Skip off-screen blocks").changed(){self.gpu.spatial_culling=self.settings.spatial_culling;self.mark_settings_dirty();self.dirty=true;}
+                        if ui.checkbox(&mut self.settings.packed_3mf, "Compact 3MF vertices (20 B)").on_hover_text("Optional quantized normals and 8-bit palette; applies on open/reload. Falls back to full precision for unsupported data.").changed(){self.mark_settings_dirty();}
+                        ui.small("Cache and compact layout: reload to apply. No LOD or decimation.");
+                        ui.small(format!("Optimized meshes: {} | spatial blocks: {}",self.optimized_mesh_count,self.gpu.spatial_batches()));
+                    });
                     ui.collapsing("Meshes", |ui| {
                         ui.horizontal(|ui| {
                             if ui.button("All").clicked() {
                                 self.visible.fill(true);
+                                self.fit_pending = true;
                                 self.dirty = true;
                             }
                             if ui.button("None").clicked() {
                                 self.visible.fill(false);
+                                self.fit_pending = true;
                                 self.dirty = true;
                             }
                         });
@@ -666,6 +687,7 @@ impl eframe::App for Viewer {
                                     .checkbox(&mut self.visible[i], format!("{n} ({count})"))
                                     .changed()
                                 {
+                                    self.fit_pending = true;
                                     self.dirty = true;
                                 }
                             }
@@ -780,11 +802,16 @@ impl eframe::App for Viewer {
                         }
                     }
                     if response.double_clicked() {
-                        self.cam = Camera {
-                            ortho: self.cam.ortho,
-                            ..Camera::default()
-                        };
+                        self.fit_pending = true;
                         self.dirty = true;
+                    }
+                }
+                if self.fit_pending && self.bench.is_none() {
+                    let [w,h]=self.gpu.size();
+                    if w>0 && h>0 {
+                        self.gpu.fit(&mut self.cam,&self.visible,w as f32/h as f32);
+                        self.fit_pending=false;
+                        self.dirty=true;
                     }
                 }
                 let now = Instant::now();
@@ -898,5 +925,6 @@ spin = false
         let roundtrip: ViewerSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
         assert!(roundtrip.transparent_capture);
         assert!(!settings.dolly_zoom && !roundtrip.dolly_zoom);
+        assert!(roundtrip.optimize_meshes && roundtrip.spatial_culling && !roundtrip.packed_3mf);
     }
 }
