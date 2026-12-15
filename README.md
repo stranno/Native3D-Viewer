@@ -1,9 +1,18 @@
-# Native3D Viewer — Phase 2 (v0.4.1 experimental)
+# Native3D Viewer — Phase 2 (v0.4.2 experimental)
 
 Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
 
 **Status: source prototype, not compiled or executed by the authoring environment.** No binary, performance result or confirmed format compatibility is claimed. Rust/Cargo and dependency downloads were unavailable here. CI and local builds are provided for validation. The included test cases have not run. No Cargo.lock was generated; commit it after the first successful build to lock transitive dependencies.
 
+
+## v0.4.2 — 3MF geometry and memory optimization
+
+- Reuse matching 3MF vertices across original faces and painted subdivisions. Position, normal and RGB must match exactly (apart from equivalent signed zero); there is no distance tolerance or color quantization. The weld cache is bounded at 524,288 entries per mesh to limit temporary CPU memory; a reset can leave some distant duplicates intact. No welding is performed across build instances. Hard normal/color boundaries remain distinct.
+- Collapse a paint subtree only when every leaf has the same filament state and its original face has identical corner normals and base colors. Mixed paint regions and varying-normal faces keep their subdivisions. Flat normals are evaluated without redundant barycentric interpolation. Floating-point rounding and triangle-edge rasterization may differ slightly; no general mesh decimation or topology repair is performed. Zero/invalid-normal source triangles are counted but retained to preserve source bounds. Existing paint limits still apply to the decoded triangle count before optimization.
+- Reuse the paint decoder workspace, remove per-branch heap allocations, and use an exact 256-entry sRGB-to-linear lookup table for 3MF palette colors. This is import-time work only.
+- Opaque untextured 3MF meshes with zero UV and unit vertex alpha use a 36-byte GPU vertex instead of 48 bytes: full f32 XYZ, normal and RGB, with constant UV/alpha reconstructed by a dedicated vertex entry point. The fragment shader and original OBJ/GLB/STL/STEP/benchmark vertex path are unchanged. Future 3MF meshes with nonconstant UV or alpha or textures fall back to the full layout. Buffer batching uses the actual GPU stride. This reduces GPU vertex storage by 25% even when welding finds no duplicates; index storage is unchanged. CPU import vertices retain the full layout.
+- Project Overview shows decoded and rendered triangle counts, removed redundant paint triangles, indexed vertices and reused corners. The info panel shows GPU vertex stride for 3MF. Vertex counts are imported mesh counts; batch boundaries can duplicate some vertices in the actual GPU buffers. No new dependencies, settings changes, or changes to the capture workflow.
+- Tests cover mixed/uniform paint subtrees, cache eviction and preservation of hard seams, the complete 3MF builder on a planar painted face, compact vertex layout, and batching with the actual stride. Independent Python simulations checked 5,000 randomized paint trees for exact oriented area per color and 50,000 corner references for attribute preservation. These are algorithm checks, not measurements of the Rust executable. The actual user model was not supplied; no real speedup is claimed. Rust build, GPU validation and profiling remain to be done in CI/on target hardware.
 
 ## v0.4.1 — Alpha cutoff and large meshes
 

@@ -7,6 +7,14 @@ struct Material { color: vec4<f32>, params: vec4<f32>, }
 struct In { @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) color: vec4<f32>, }
 struct Out { @builtin(position) clip: vec4<f32>, @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) color: vec4<f32>, }
 @vertex fn vs_main(v: In)->Out { var o:Out; o.clip=camera.view_proj*vec4(v.p,1.0); o.p=v.p; o.n=v.n; o.uv=v.uv; o.color=v.color; return o; }
+// A second vertex layout for opaque 3MF geometry. Restore the exact
+// constants omitted from its buffers; the fragment shader is shared.
+struct In3mf { @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(3) rgb: vec3<f32>, }
+@vertex fn vs_3mf(v: In3mf)->Out {
+    var o:Out;
+    o.clip=camera.view_proj*vec4(v.p,1.0); o.p=v.p; o.n=v.n;
+    o.uv=vec2(0.0); o.color=vec4(v.rgb,1.0); return o;
+}
 fn srgb(c:vec3<f32>)->vec3<f32> { let x=max(c,vec3(0.0)); return select(12.92*x,1.055*pow(x,vec3(1.0/2.4))-0.055,x>vec3(0.0031308)); }
 @fragment fn fs_main(v:Out,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {
     let sampled=textureSample(tex,tex_sampler,v.uv);

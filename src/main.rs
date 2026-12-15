@@ -254,7 +254,7 @@ impl Viewer {
                 Ok(loaded) => {
                     let start = Instant::now();
                     let m = loaded.model;
-                    if let Err(e) = self.gpu.upload(&m) {
+                    if let Err(e) = self.gpu.upload(&m, loaded.project.is_some()) {
                         self.error = Some(e.to_string());
                         return;
                     }
@@ -573,6 +573,7 @@ impl eframe::App for Viewer {
                 }
                 ui.label(format!("Triangles: {}", self.triangles));
                 ui.label(format!("Vertices: {}", self.vertices));
+                if self.project.is_some() {ui.label(format!("GPU vertex stride: {} bytes", self.gpu.vertex_stride()));}
                 ui.label(format!("Draw meshes: {}", self.names.len()));
                 let batches = self.gpu.draw_batches();
                 if batches != self.names.len() {

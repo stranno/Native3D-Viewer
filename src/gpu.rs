@@ -8,6 +8,25 @@ use w::util::DeviceExt;
 
 const COLOR: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
+
+// 3MF import currently emits opaque vertex colors and zero UVs only.
+// Keep every non-constant attribute at its original f32 precision.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Compact3mfVertex {
+    p: [f32;3],
+    n: [f32;3],
+    rgb: [f32;3],
+}
+impl From<&Vertex> for Compact3mfVertex {
+    fn from(v:&Vertex)->Self {
+        Self{p:v.p,n:v.n,rgb:[v.color[0],v.color[1],v.color[2]]}
+    }
+}
+fn can_compact_3mf(model:&Model, is_3mf:bool)->bool {
+    is_3mf && model.materials.iter().all(|m|m.alpha==0 && m.texture.is_none())
+        && model.meshes.iter().all(|m|m.vertices.iter().all(|v|v.uv==[0.;2] && v.color[3]==1.))
+}
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CameraUniform {
@@ -115,9 +134,9 @@ fn for_each_mesh_batch(
     vertices: &[Vertex],
     indices: &[u32],
     max_buffer_bytes: u64,
+    stride: u64,
     mut emit: impl FnMut(&[Vertex], &[u32]),
 ) -> anyhow::Result<()> {
-    let stride = std::mem::size_of::<Vertex>() as u64;
     if indices.is_empty() { return Ok(()); }
     if indices.len() % 3 != 0 || vertices.is_empty() {
         anyhow::bail!("Invalid triangle mesh");
@@ -199,6 +218,8 @@ pub struct Gpu {
     camera_bind: w::BindGroup,
     layout: w::BindGroupLayout,
     opaque: w::RenderPipeline,
+    opaque_3mf: w::RenderPipeline,
+    compact_3mf: bool,
     blend: w::RenderPipeline,
     samplers: [w::Sampler; 2],
     meshes: Vec<GpuMesh>,
@@ -210,19 +231,26 @@ fn pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
     blend: bool,
+    compact_3mf: bool,
 ) -> w::RenderPipeline {
-    let attrs = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4];
+    let full_attrs = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4];
+    let compact_attrs = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,3=>Float32x3];
+    let (attrs,stride,entry)=if compact_3mf {
+        (&compact_attrs[..],std::mem::size_of::<Compact3mfVertex>() as u64,"vs_3mf")
+    } else {
+        (&full_attrs[..],std::mem::size_of::<Vertex>() as u64,"vs_main")
+    };
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("model pipeline"),
         layout: Some(layout),
         vertex: w::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(entry),
             compilation_options: Default::default(),
             buffers: &[w::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Vertex>() as u64,
+                array_stride: stride,
                 step_mode: w::VertexStepMode::Vertex,
-                attributes: &attrs,
+                attributes: attrs,
             }],
         },
         fragment: Some(w::FragmentState {
@@ -329,8 +357,9 @@ impl Gpu {
             label: Some("viewer WGSL"),
             source: w::ShaderSource::Wgsl(include_str!("viewer.wgsl").into()),
         });
-        let opaque = pipeline(d, &pl, &shader, false);
-        let blend = pipeline(d, &pl, &shader, true);
+        let opaque = pipeline(d, &pl, &shader, false, false);
+        let opaque_3mf = pipeline(d, &pl, &shader, false, true);
+        let blend = pipeline(d, &pl, &shader, true, false);
         let samplers = [
             make_sampler(d, w::FilterMode::Linear),
             make_sampler(d, w::FilterMode::Nearest),
@@ -343,6 +372,8 @@ impl Gpu {
             camera_bind,
             layout,
             opaque,
+            opaque_3mf,
+            compact_3mf: false,
             blend,
             samplers,
             meshes: vec![],
@@ -409,7 +440,10 @@ impl Gpu {
         self.target.as_ref().map(|t| t.size).unwrap_or([0, 0])
     }
     pub fn draw_batches(&self) -> usize { self.meshes.len() }
-    pub fn upload(&mut self, model: &Model) -> anyhow::Result<()> {
+    pub fn vertex_stride(&self) -> usize { if self.compact_3mf { std::mem::size_of::<Compact3mfVertex>() } else { std::mem::size_of::<Vertex>() } }
+    pub fn upload(&mut self, model: &Model, is_3mf: bool) -> anyhow::Result<()> {
+        let compact_3mf=can_compact_3mf(model,is_3mf);
+        let stride=if compact_3mf {std::mem::size_of::<Compact3mfVertex>() as u64} else {std::mem::size_of::<Vertex>() as u64};
         let d = &self.rs.device;
         let q = &self.rs.queue;
         let limits = d.limits();
@@ -526,12 +560,21 @@ impl Gpu {
             // Every batch of the original mesh uses the same sorting center,
             // material and visibility flag. Stable alpha sorting retains order.
             let center = (lo + hi) * 0.5;
-            for_each_mesh_batch(&m.vertices, &m.indices, limits.max_buffer_size, |vertices, indices| {
-                let v = d.create_buffer_init(&w::util::BufferInitDescriptor {
-                    label: Some(&m.name),
-                    contents: bytemuck::cast_slice(vertices),
-                    usage: w::BufferUsages::VERTEX,
-                });
+            for_each_mesh_batch(&m.vertices, &m.indices, limits.max_buffer_size, stride, |vertices, indices| {
+                let v = if compact_3mf {
+                    let packed:Vec<Compact3mfVertex>=vertices.iter().map(Compact3mfVertex::from).collect();
+                    d.create_buffer_init(&w::util::BufferInitDescriptor {
+                        label: Some(&m.name),
+                        contents: bytemuck::cast_slice(&packed),
+                        usage: w::BufferUsages::VERTEX,
+                    })
+                } else {
+                    d.create_buffer_init(&w::util::BufferInitDescriptor {
+                        label: Some(&m.name),
+                        contents: bytemuck::cast_slice(vertices),
+                        usage: w::BufferUsages::VERTEX,
+                    })
+                };
                 let i = d.create_buffer_init(&w::util::BufferInitDescriptor {
                     label: None,
                     contents: bytemuck::cast_slice(indices),
@@ -550,6 +593,7 @@ impl Gpu {
         }
         self.meshes = meshes;
         self.materials = materials;
+        self.compact_3mf = compact_3mf;
         self.bytes = bytes;
         Ok(())
     }
@@ -597,7 +641,7 @@ impl Gpu {
             p.set_scissor_rect(x, y, w, h);
         }
         p.set_bind_group(0, &self.camera_bind, &[]);
-        p.set_pipeline(&self.opaque);
+        p.set_pipeline(if self.compact_3mf { &self.opaque_3mf } else { &self.opaque });
         let mut transparent = Vec::new();
         let eye = cam.eye();
         for (i, m) in self.meshes.iter().enumerate() {
@@ -860,7 +904,7 @@ mod mesh_batch_tests {
         let v = vertices(5);
         let i = [0, 1, 2, 2, 3, 4];
         let mut calls = 0;
-        for_each_mesh_batch(&v, &i, 1024, |bv, bi| {
+        for_each_mesh_batch(&v, &i, 1024, 48, |bv, bi| {
             calls += 1;
             assert_eq!(bv.as_ptr(), v.as_ptr());
             assert_eq!(bi.as_ptr(), i.as_ptr());
@@ -871,7 +915,7 @@ mod mesh_batch_tests {
     fn assert_split(v: &[Vertex], i: &[u32], limit: u64) {
         let mut rebuilt = Vec::<u32>::new();
         let mut calls = 0;
-        for_each_mesh_batch(v, i, limit, |bv, bi| {
+        for_each_mesh_batch(v, i, limit, 48, |bv, bi| {
             calls += 1;
             assert!(!bv.is_empty() && !bi.is_empty());
             assert!(std::mem::size_of_val(bv) as u64 <= limit);
@@ -902,8 +946,25 @@ mod mesh_batch_tests {
     }
 
     #[test]
+    fn compact_layout_preserves_nonconstant_attributes() {
+        let v=Vertex{p:[0.1234,-8.,1.],n:[0.1,0.2,0.3],uv:[0.;2],color:[0.0003035,0.15,0.81,1.]};
+        let p=Compact3mfVertex::from(&v);
+        assert_eq!(std::mem::size_of::<Compact3mfVertex>(),36);
+        assert_eq!(p.p,v.p);assert_eq!(p.n,v.n);assert_eq!(p.rgb,[v.color[0],v.color[1],v.color[2]]);
+        let mut model=crate::model::Model{name:"test".into(),meshes:vec![crate::model::Mesh{name:"mesh".into(),vertices:vec![v],indices:vec![0,0,0],material:0}],materials:vec![Default::default()],dimensions:Vec3::ZERO,warnings:vec![]};
+        assert!(can_compact_3mf(&model,true));assert!(!can_compact_3mf(&model,false));
+        model.meshes[0].vertices[0].uv[0]=0.1;
+        assert!(!can_compact_3mf(&model,true));
+    }
+    #[test]
+    fn compact_batch_uses_actual_stride() {
+        let v=vertices(4);let i=[0,1,2,1,2,3];let mut calls=0;
+        for_each_mesh_batch(&v,&i,144,36,|bv,bi|{calls+=1;assert_eq!(bv.len(),4);assert_eq!(bi,&i[..]);}).unwrap();
+        assert_eq!(calls,1);
+    }
+    #[test]
     fn split_rejects_invalid_index() {
         let v = vertices(5);
-        assert!(for_each_mesh_batch(&v, &[0, 1, 99], 3 * 48, |_, _| {}).is_err());
+        assert!(for_each_mesh_batch(&v, &[0, 1, 99], 3 * 48, 48, |_, _| {}).is_err());
     }
 }

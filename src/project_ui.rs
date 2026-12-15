@@ -42,7 +42,12 @@ impl ProjectUi {
                             ui.separator();
                             ui.label(format!("Original triangle instances: {}",p.source_faces));
                             ui.label(format!("Paint-coded triangle instances: {}",p.painted_faces));
-                            ui.label(format!("Rendered triangles after subdivision: {}",p.rendered_faces));
+                            ui.label(format!("Decoded triangles before optimization: {}",p.decoded_faces));
+                            ui.label(format!("Rendered triangles: {}",p.rendered_faces));
+                            ui.label(format!("Redundant paint triangles removed: {}",p.decoded_faces.saturating_sub(p.rendered_faces)));
+                            ui.label(format!("Indexed vertices: {}",p.indexed_vertices));
+                            ui.label(format!("Triangle corners reused: {}",p.rendered_faces.saturating_mul(3).saturating_sub(p.indexed_vertices)));
+                            if p.degenerate_faces>0 {ui.small(format!("Source faces with zero/invalid normal: {} (retained; not a manifold check)",p.degenerate_faces));}
                             ui.heading("Filaments");
                             if p.filaments.is_empty(){ui.small("No slicer filament palette stored.");}
                             for (i,f) in p.filaments.iter().enumerate(){

@@ -24,6 +24,9 @@ pub struct Project {
     pub source_faces: usize,
     pub painted_faces: usize,
     pub rendered_faces: usize,
+    pub decoded_faces: usize,
+    pub indexed_vertices: usize,
+    pub degenerate_faces: usize,
 }
 #[derive(Clone)]
 pub struct Filament { pub color:Option<[u8;4]>, pub kind:String, pub profile:String }
@@ -46,7 +49,12 @@ fn hex_color(s:&str)->Option<Color> {
     for (i, pair) in s.as_bytes().chunks_exact(2).enumerate() { c[i]=u8::from_str_radix(std::str::from_utf8(pair).ok()?,16).ok()?; }
     Some(c)
 }
-fn color_linear(c:Color)->[f32;4] { [linear(c[0] as f32/255.),linear(c[1] as f32/255.),linear(c[2] as f32/255.),1.] }
+fn color_linear(c:Color)->[f32;4] {
+    // Same conversion as before; avoid repeated powf for the 8-bit palette.
+    static LUT: std::sync::OnceLock<[f32;256]> = std::sync::OnceLock::new();
+    let t=LUT.get_or_init(||std::array::from_fn(|i|linear(i as f32/255.)));
+    [t[c[0] as usize],t[c[1] as usize],t[c[2] as usize],1.]
+}
 fn package_path(base:&str, target:&str)->Result<String> {
     let target=target.replace('\\',"/");
     if target.contains(':') || target.contains('?') || target.contains('#') {bail!("Unsupported external 3MF resource: {target}");}
@@ -154,31 +162,82 @@ fn parse_model_settings(data:&[u8],project:&mut Project)->Result<Assignments> {
 }
 // Hex stream consumed from the least-significant nibble (right to left).
 // A leaf holds a filament state; a branch holds the edge split pattern.
-fn paint_decode(s:&str, p:[Vec3;3])->Result<Vec<([Vec3;3],usize)>> {
+#[derive(Default)]
+struct DecodedPaint {
+    leaves: Vec<([Vec3;3],usize)>,
+    raw_leaves: usize,
+}
+// Do not collapse mixed-state branches. For a face with uniform corner
+// normals and base color, a uniform-state subtree is visually redundant.
+fn decode_paint_into(s:&str, p:[Vec3;3], collapse:bool, out:&mut DecodedPaint)->Result<()> {
+    out.leaves.clear();out.raw_leaves=0;
     if s.len()>65536 {bail!("Paint stream too long");}
     let mut codes=s.chars().rev().map(|c|c.to_digit(16).map(|x|x as usize));
     fn next(c:&mut impl Iterator<Item=Option<usize>>)->Result<usize>{c.next().flatten().context("Truncated/invalid paint stream")}
-    fn node(c:&mut impl Iterator<Item=Option<usize>>,p:[Vec3;3],depth:usize,out:&mut Vec<([Vec3;3],usize)>)->Result<()> {
-        if depth>32 || out.len()>=65536 {bail!("Paint subdivision limit exceeded");}
+    fn node(c:&mut impl Iterator<Item=Option<usize>>,p:[Vec3;3],depth:usize,out:&mut DecodedPaint,collapse:bool)->Result<Option<usize>> {
+        if depth>32 || out.raw_leaves>=65536 {bail!("Paint subdivision limit exceeded");}
         let code=next(c)?; let count=code&3;let side=code>>2;
         if count==0 {
             let mut state=side;
             if side==3 {loop {let n=next(c)?;state+=n;if state>127 {bail!("Unsupported paint state");}if n!=15{break;}}}
-            out.push((p,state));return Ok(());
+            out.raw_leaves+=1;
+            out.leaves.push((p,state));return Ok(Some(state));
         }
         if side>2 || (count==3 && side!=0){bail!("Invalid paint split orientation");}
         let [a,b,d]=[p[side],p[(side+1)%3],p[(side+2)%3]];
         let ab=(a+b)*0.5;let bd=(b+d)*0.5;let da=(d+a)*0.5;
-        let children=match count {
-            1=>vec![[a,b,bd],[bd,d,a]],
-            2=>vec![[a,ab,da],[ab,b,da],[b,d,da]],
-            _=>vec![[a,ab,da],[ab,b,bd],[bd,d,da],[ab,bd,da]],
+        // Fixed-size stack array instead of a heap allocation for every branch.
+        let (children,len)=match count {
+            1=>([[a,b,bd],[bd,d,a],p,p],2),
+            2=>([[a,ab,da],[ab,b,da],[b,d,da],p],3),
+            _=>([[a,ab,da],[ab,b,bd],[bd,d,da],[ab,bd,da]],4),
         };
-        for tri in children.into_iter().rev(){node(c,tri,depth+1,out)?;}
-        Ok(())
+        let start=out.leaves.len();
+        let mut common=None;
+        for (i,&tri) in children[..len].iter().rev().enumerate(){
+            let state=node(c,tri,depth+1,out,collapse)?;
+            if i==0 {common=state;} else if common!=state {common=None;}
+        }
+        if collapse {
+            if let Some(state)=common {
+                out.leaves.truncate(start);
+                out.leaves.push((p,state));
+            }
+        }
+        Ok(common)
     }
-    let mut out=Vec::new();node(&mut codes,p,0,&mut out)?;
-    if codes.next().is_some(){bail!("Trailing paint data");}Ok(out)
+    node(&mut codes,p,0,out,collapse)?;
+    if codes.next().is_some(){bail!("Trailing paint data");}Ok(())
+}
+#[cfg(test)]
+fn paint_decode_with(s:&str,p:[Vec3;3],collapse:bool)->Result<DecodedPaint> {
+    let mut out=DecodedPaint::default();decode_paint_into(s,p,collapse,&mut out)?;Ok(out)
+}
+#[cfg(test)]
+fn paint_decode(s:&str,p:[Vec3;3])->Result<Vec<([Vec3;3],usize)>> {
+    Ok(paint_decode_with(s,p,false)?.leaves)
+}
+
+// Exact attribute welding in local object space. No positional tolerance,
+// no normal quantization and no merging across paint or hard-normal seams.
+// A bounded map avoids consuming gigabytes on models with many unique corners.
+const WELD_CACHE_LIMIT:usize=524_288;
+struct VertexCache { map:HashMap<[u32;7],u32>, limit:usize }
+fn float_key(v:f32)->u32 {if v==0. {0}else{v.to_bits()}}
+impl VertexCache {
+    fn new()->Self {Self{map:HashMap::new(),limit:WELD_CACHE_LIMIT}}
+    fn index(&mut self,vertices:&mut Vec<Vertex>,p:Vec3,n:Vec3,c:Color,transform:&impl Fn(Vec3,Vec3,Color)->Vertex)->u32 {
+        let pkey=p.to_array().map(float_key);
+        let nkey=n.to_array().map(float_key);
+        // The importer has always ignored the alpha component of 3MF colors.
+        let key=[pkey[0],pkey[1],pkey[2],nkey[0],nkey[1],nkey[2],u32::from_le_bytes([c[0],c[1],c[2],255])];
+        if let Some(&id)=self.map.get(&key){return id;}
+        if self.map.len()>=self.limit {self.map.clear();}
+        let id=vertices.len() as u32;
+        vertices.push(transform(p,n,c));
+        self.map.insert(key,id);
+        id
+    }
 }
 fn slot_color(project:&Project,slot:usize)->Option<Color>{slot.checked_sub(1).and_then(|i|project.filaments.get(i)).and_then(|f|f.color)}
 fn yup(v:Vec3)->Vec3 {Vec3::new(v.x,v.z,-v.y)}
@@ -218,51 +277,70 @@ impl Builder<'_> {
                 let angle=a.dot(b).clamp(-1.,1.).acos();normals[f.v[i]]+=n*angle;
             }
         }
-        let mut cached:HashMap<(usize,Color,[u32;3]),u32>=HashMap::new();
+        let mut cached=VertexCache::new();
         let transform=|p:Vec3,n:Vec3,c:Color|Vertex{p:yup(world.transform_point3(p)).to_array(),n:yup((nmat*n).normalize_or_zero()).to_array(),uv:[0.;2],color:color_linear(c)};
+        let base_slot=slot.or_else(||(!self.project.filaments.is_empty()).then_some(1));
+        let base_color=base_slot.and_then(|s|slot_color(self.project,s));
+        if base_slot.is_some() && base_color.is_none(){self.warnings.insert("Some filament slots have no stored color; using 3MF material or neutral color.".into());}
+        let mut paint=DecodedPaint::default();
         for f in &obj.faces {
             self.project.source_faces+=1;
             let p=f.v.map(|i|obj.positions[i]);
             let flat=(p[1]-p[0]).cross(p[2]-p[0]).normalize_or_zero();
             let corner_normals=f.v.map(|i|{let n=normals[i].normalize_or_zero();if n.dot(flat)<0.7071068{flat}else{n}});
-            let base_slot=slot.or_else(||(!self.project.filaments.is_empty()).then_some(1));
-            let base_color=base_slot.and_then(|s|slot_color(self.project,s));
-            if base_slot.is_some() && base_color.is_none(){self.warnings.insert("Some filament slots have no stored color; using 3MF material or neutral color.".into());}
             let pid=f.pid.or(obj.pid);let first=f.prop[0].or(obj.pindex).unwrap_or(0);
             let cols:[Color;3]=std::array::from_fn(|i| {
                 let color=pid.and_then(|id|part.colors.get(&id)).and_then(|cs|cs.get(f.prop[i].unwrap_or(first))).copied();
                 if slot.is_some() {base_color.or(color).unwrap_or(NEUTRAL)} else {color.or(base_color).unwrap_or(NEUTRAL)}
             });
             if pid.is_some_and(|id|!part.colors.contains_key(&id)) && base_color.is_none(){self.warnings.insert("Unsupported 3MF material resource (e.g. texture or composite); using neutral color.".into());}
-            let mut leaves=None;
-            if let Some(s)=&f.paint {
+            // Subtree merging is intentionally restricted to uniform normals
+            // and base colors. Smooth shading and vertex-color gradients retain
+            // the original subdivisions even when filament states match.
+            let uniform_normal=corner_normals[0]==corner_normals[1] && corner_normals[0]==corner_normals[2];
+            let collapse=uniform_normal && cols[0]==cols[1] && cols[0]==cols[2];
+            let decoded=if let Some(s)=&f.paint {
                 self.project.painted_faces+=1;
-                match paint_decode(s,p) {Ok(v)=>leaves=Some(v),Err(_)=>{self.warnings.insert("Some paint data could not be decoded; using base colors for those faces.".into());}}
-            }
+                match decode_paint_into(s,p,collapse,&mut paint) {Ok(())=>true,Err(_)=>{self.warnings.insert("Some paint data could not be decoded; using base colors for those faces.".into());false}}
+            } else {false};
+            self.project.decoded_faces+=if decoded {paint.raw_leaves}else{1};
+            if self.project.decoded_faces>MAX_TRIANGLES {bail!("3MF decoded geometry exceeds 12 million triangles");}
+            // Zero-area source triangles have no visible surface. Retain them
+            // in the mesh to preserve bounds, but report them for inspection.
+            if flat==Vec3::ZERO {self.project.degenerate_faces+=1;}
+            let leaves=decoded.then_some(paint.leaves.as_slice());
             // Share vertices at uniform/original faces, preserving hard color boundaries.
             if leaves.as_ref().is_none_or(|v|v.len()==1) {
                 let state=leaves.as_ref().and_then(|v|v.first()).map(|x|x.1).unwrap_or(0);
                 let painted=slot_color(self.project,state);
                 if state>0&&painted.is_none(){self.warnings.insert("Paint references a missing filament color; using the base color.".into());}
                 let mut idx=[0u32;3];
-                for i in 0..3 {let vi=f.v[i];let color=painted.unwrap_or(cols[i]);let n=corner_normals[i];let v=*cached.entry((vi,color,n.to_array().map(f32::to_bits))).or_insert_with(||{let id=mesh.vertices.len() as u32;mesh.vertices.push(transform(p[i],n,color));id});idx[i]=v;}
+                for i in 0..3 {let color=painted.unwrap_or(cols[i]);idx[i]=cached.index(&mut mesh.vertices,p[i],corner_normals[i],color,&transform);}
                 if det<0.{idx.swap(1,2);}mesh.indices.extend(idx);
                 self.project.rendered_faces+=1;
             } else if let Some(leaves)=leaves {
                 if self.project.rendered_faces+leaves.len()>MAX_TRIANGLES {bail!("3MF painted geometry exceeds 12 million triangles");}
                 // Subdivision occurs on the original surface, not via a texture approximation.
                 let e0=p[1]-p[0];let e1=p[2]-p[0];let d00=e0.dot(e0);let d01=e0.dot(e1);let d11=e1.dot(e1);let denom=d00*d11-d01*d01;
-                for (tri,state) in leaves {
+                for &(tri,state) in leaves {
                     let color=slot_color(self.project,state);
                     if state>0&&color.is_none(){self.warnings.insert("Paint references a missing filament color; using the base color.".into());}
-                    let start=mesh.vertices.len() as u32;
-                    for q in tri {let d=q-p[0];let (u,v)=if denom.abs()>1e-30 {((d11*d.dot(e0)-d01*d.dot(e1))/denom,(d00*d.dot(e1)-d01*d.dot(e0))/denom)}else{(0.,0.)};let n=(corner_normals[0]*(1.-u-v)+corner_normals[1]*u+corner_normals[2]*v).normalize_or_zero();mesh.vertices.push(transform(q,if n==Vec3::ZERO{flat}else{n},color.unwrap_or(cols[0])));}
-                    mesh.indices.extend(if det<0.{[start,start+2,start+1]}else{[start,start+1,start+2]});self.project.rendered_faces+=1;
+                    let mut idx=[0u32;3];
+                    for (i,q) in tri.into_iter().enumerate() {
+                        // A constant normal stays constant; avoid floating-point
+                        // cancellation and redundant interpolation on flat paint.
+                        let n=if uniform_normal {corner_normals[0]} else {
+                            let d=q-p[0];let (u,v)=if denom.abs()>1e-30 {((d11*d.dot(e0)-d01*d.dot(e1))/denom,(d00*d.dot(e1)-d01*d.dot(e0))/denom)}else{(0.,0.)};
+                            (corner_normals[0]*(1.-u-v)+corner_normals[1]*u+corner_normals[2]*v).normalize_or_zero()
+                        };
+                        idx[i]=cached.index(&mut mesh.vertices,q,if n==Vec3::ZERO{flat}else{n},color.unwrap_or(cols[0]),&transform);
+                    }
+                    if det<0.{idx.swap(1,2);}mesh.indices.extend(idx);self.project.rendered_faces+=1;
                 }
             }
             if self.project.rendered_faces>MAX_TRIANGLES {bail!("3MF geometry exceeds 12 million triangles");}
         }
-        if !mesh.indices.is_empty(){self.meshes.push(mesh);}Ok(())
+        if !mesh.indices.is_empty(){self.project.indexed_vertices+=mesh.vertices.len();self.meshes.push(mesh);}Ok(())
     }
 }
 fn thumbnail(z:&mut ZipArchive<File>,name:&str)->Option<image::RgbaImage>{
@@ -338,6 +416,54 @@ mod tests {
         assert_eq!(a[0].0,[Vec3::new(0.5,0.5,0.),Vec3::Y,Vec3::ZERO]);
         for s in ["1","D","4F","04","Z"] {assert!(paint_decode(s,p).is_err(),"{s}");}
     }
+    #[test] fn uniform_paint_subtrees_collapse_without_losing_mixed_regions(){
+        let p=[Vec3::ZERO,Vec3::X,Vec3::Y];
+        let a=paint_decode_with("441",p,true).unwrap();
+        assert_eq!(a.raw_leaves,2);assert_eq!(a.leaves,vec![(p,1)]);
+        let b=paint_decode_with("481",p,true).unwrap();
+        assert_eq!(b.raw_leaves,2);assert_eq!(b.leaves,paint_decode("481",p).unwrap());
+        let c=paint_decode_with("84411",p,true).unwrap();
+        assert_eq!(c.raw_leaves,3);assert_eq!(c.leaves.len(),2);
+        assert_eq!(c.leaves.iter().map(|x|x.1).collect::<Vec<_>>(),vec![1,2]);
+        let unmerged=paint_decode_with("441",p,false).unwrap();assert_eq!(unmerged.leaves.len(),2);
+    }
+    #[test] fn exact_vertex_cache_preserves_color_and_normal_seams(){
+        let mut cache=VertexCache::new();let mut vertices=Vec::new();
+        let transform=|p:Vec3,n:Vec3,c:Color|Vertex{p:p.to_array(),n:n.to_array(),uv:[0.;2],color:color_linear(c)};
+        let red=[255,0,0,255];let blue=[0,0,255,255];
+        let a=cache.index(&mut vertices,Vec3::ZERO,Vec3::Z,red,&transform);
+        let b=cache.index(&mut vertices,Vec3::new(-0.,0.,0.),Vec3::Z,red,&transform);
+        assert_eq!(a,b);
+        let c=cache.index(&mut vertices,Vec3::ZERO,Vec3::Z,blue,&transform);
+        let d=cache.index(&mut vertices,Vec3::ZERO,Vec3::Y,red,&transform);
+        let e=cache.index(&mut vertices,Vec3::new(0.000001,0.,0.),Vec3::Z,red,&transform);
+        assert_eq!(vertices.len(),4);assert_ne!(a,c);assert_ne!(a,d);assert_ne!(a,e);
+        cache.limit=4;
+        let f=cache.index(&mut vertices,Vec3::X,Vec3::Z,red,&transform);
+        assert_eq!(f,4);assert_eq!(cache.map.len(),1);assert_eq!(vertices[a as usize].p,[0.;3]);
+    }
+    #[test] fn painted_leaf_vertices_are_reused(){
+        let p=[Vec3::ZERO,Vec3::X,Vec3::Y];
+        let leaves=paint_decode("44443",p).unwrap();
+        let transform=|p:Vec3,n:Vec3,c:Color|Vertex{p:p.to_array(),n:n.to_array(),uv:[0.;2],color:color_linear(c)};
+        let mut cache=VertexCache::new();let mut vertices=Vec::new();let mut indices=Vec::new();
+        for (tri,_) in leaves {for q in tri {indices.push(cache.index(&mut vertices,q,Vec3::Z,[255,0,0,255],&transform));}}
+        assert_eq!(indices.len(),12);assert_eq!(vertices.len(),6);
+    }
+    #[test] fn builder_preserves_mixed_paint_and_collapses_uniform_paint(){
+        for (code,expected_faces,expected_vertices) in [("44443",1,3),("44483",4,9)] {
+            let obj=Object{name:"test".into(),pid:None,pindex:None,positions:vec![Vec3::ZERO,Vec3::X,Vec3::Y],faces:vec![Face{v:[0,1,2],pid:None,prop:[None;3],paint:Some(code.into())}],components:vec![]};
+            let part=Part{unit:1.,objects:HashMap::new(),colors:HashMap::new(),build:vec![],metadata:BTreeMap::new()};
+            let parts=HashMap::new();let assign=Assignments::default();
+            let mut project=Project{filaments:vec![Filament{color:Some([255,0,0,255]),kind:String::new(),profile:String::new()},Filament{color:Some([0,0,255,255]),kind:String::new(),profile:String::new()}],..Default::default()};
+            let mut builder=Builder{parts:&parts,assign:&assign,project:&mut project,meshes:vec![],warnings:HashSet::new(),active:HashSet::new()};
+            builder.mesh(&obj,&part,Mat4::IDENTITY,None,"test").unwrap();
+            assert_eq!(builder.project.decoded_faces,4);assert_eq!(builder.project.rendered_faces,expected_faces);
+            let mesh=&builder.meshes[0];assert_eq!(mesh.vertices.len(),expected_vertices);
+            assert_eq!(mesh.indices.len(),expected_faces*3);
+            assert_eq!(mesh.vertices.iter().any(|v|v.color[2]>0.9),expected_faces==4);
+        }
+    }
     #[test] fn transform_and_paths(){let t=matrix(Some("1 0 0 0 1 0 0 0 1 2 3 4"),25.4).unwrap();assert!((t.transform_point3(Vec3::ZERO)-Vec3::new(50.8,76.2,101.6)).length()<0.001);assert_eq!(package_path("3D/root.model","Objects/a.model").unwrap(),"3D/Objects/a.model");assert_eq!(package_path("3D/root.model","/3D/a.model").unwrap(),"3D/a.model");}
     #[test] fn standard_materials_fixture(){
         let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/standard_materials.3mf");
@@ -346,7 +472,7 @@ mod tests {
     }
     #[test] fn fixture_import(){
         let p=Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/painted_project.3mf");
-        let (m,p)=load(&p).unwrap();assert_eq!(p.source_faces,4);assert_eq!(p.painted_faces,2);assert_eq!(p.rendered_faces,5);assert_eq!(p.filaments.len(),2);assert_eq!(p.plates.len(),1);
+        let (m,p)=load(&p).unwrap();assert_eq!(p.source_faces,4);assert_eq!(p.painted_faces,2);assert_eq!(p.rendered_faces,5);assert_eq!(p.decoded_faces,5);assert_eq!(p.indexed_vertices,m.meshes.iter().map(|x|x.vertices.len()).sum::<usize>());assert_eq!(p.filaments.len(),2);assert_eq!(p.plates.len(),1);
         assert_eq!(m.meshes.len(),1);assert!((m.dimensions.x-10.).abs()<0.001);assert!(m.meshes[0].vertices.iter().any(|v|v.color[0]>0.9&&v.color[2]<0.1));assert!(m.meshes[0].vertices.iter().any(|v|v.color[2]>0.9&&v.color[0]<0.1));
     }
 }
