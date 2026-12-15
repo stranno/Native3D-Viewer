@@ -1,0 +1,352 @@
+//! Read-only 3MF package reader. Geometry is imported before any slicer operation.
+use crate::{model::{Material, Mesh, Model, Vertex}, step::linear};
+use anyhow::{anyhow, bail, Context, Result};
+use glam::{Mat3, Mat4, Vec3, Vec4};
+use roxmltree::{Document, Node};
+use serde_json::Value;
+use std::{collections::{BTreeMap, HashMap, HashSet}, fs::File, io::Read, path::Path};
+use zip::ZipArchive;
+
+type Color = [u8;4];
+const NEUTRAL: Color = [190,195,205,255];
+const MAX_ENTRY:u64 = 256*1024*1024;
+const MAX_TRIANGLES:usize = 12_000_000;
+
+#[derive(Default)]
+pub struct Project {
+    pub metadata: BTreeMap<String,String>,
+    pub settings: BTreeMap<String,String>,
+    pub filaments: Vec<Filament>,
+    pub plates: Vec<String>,
+    pub details: Vec<(String,String)>,
+    pub slice_details: Vec<(String,String)>,
+    pub thumbnail: Option<image::RgbaImage>,
+    pub source_faces: usize,
+    pub painted_faces: usize,
+    pub rendered_faces: usize,
+}
+#[derive(Clone)]
+pub struct Filament { pub color:Option<[u8;4]>, pub kind:String, pub profile:String }
+#[derive(Clone)]
+struct Reference { path:String, id:u32, matrix:Mat4 }
+struct Face { v:[usize;3], pid:Option<u32>, prop:[Option<usize>;3], paint:Option<String> }
+struct Object { name:String, pid:Option<u32>, pindex:Option<usize>, positions:Vec<Vec3>, faces:Vec<Face>, components:Vec<Reference> }
+struct Part { unit:f32, objects:HashMap<u32,Object>, colors:HashMap<u32,Vec<Color>>, build:Vec<Reference>, metadata:BTreeMap<String,String> }
+#[derive(Default)]
+struct Assignments { objects:HashMap<u32,(String,Option<usize>)>, parts:HashMap<(u32,u32),(String,Option<usize>)>, non_model:HashSet<(u32,u32)> }
+fn tag(n:Node<'_,'_>, name:&str)->bool { n.is_element() && n.tag_name().name()==name }
+fn child<'a,'b>(n:Node<'a,'b>, name:&str)->Option<Node<'a,'b>> { n.children().find(|&x|tag(x,name)) }
+fn attr_local<'a,'b>(n:Node<'a,'b>, name:&str)->Option<&'a str> { n.attributes().find(|a|a.name()==name).map(|a|a.value()) }
+fn req<T:std::str::FromStr>(n:Node<'_,'_>, k:&str)->Result<T> { n.attribute(k).and_then(|v|v.parse().ok()).ok_or_else(||anyhow!("Invalid 3MF {} attribute {k}",n.tag_name().name())) }
+fn opt<T:std::str::FromStr>(n:Node<'_,'_>, k:&str)->Option<T> { n.attribute(k).and_then(|v|v.parse().ok()) }
+fn hex_color(s:&str)->Option<Color> {
+    let s=s.strip_prefix('#')?;
+    if !s.is_ascii() || (s.len()!=6 && s.len()!=8) {return None;}
+    let mut c=[255;4];
+    for (i, pair) in s.as_bytes().chunks_exact(2).enumerate() { c[i]=u8::from_str_radix(std::str::from_utf8(pair).ok()?,16).ok()?; }
+    Some(c)
+}
+fn color_linear(c:Color)->[f32;4] { [linear(c[0] as f32/255.),linear(c[1] as f32/255.),linear(c[2] as f32/255.),1.] }
+fn package_path(base:&str, target:&str)->Result<String> {
+    let target=target.replace('\\',"/");
+    if target.contains(':') || target.contains('?') || target.contains('#') {bail!("Unsupported external 3MF resource: {target}");}
+    let joined=if target.starts_with('/') {target} else if let Some((dir,_))=base.rsplit_once('/') {format!("{dir}/{target}")} else {target};
+    let mut parts=Vec::new();
+    for p in joined.split('/') {match p {""|"."=>{},".."=>{if parts.pop().is_none(){bail!("Invalid 3MF package path");}},_=>parts.push(p)}}
+    Ok(parts.join("/"))
+}
+fn read_entry(z:&mut ZipArchive<File>, path:&str)->Result<Option<Vec<u8>>> {
+    let mut f=match z.by_name(path) {Ok(f)=>f,Err(zip::result::ZipError::FileNotFound)=>return Ok(None),Err(e)=>return Err(e.into())};
+    if f.size()>MAX_ENTRY {bail!("3MF entry exceeds 256 MiB: {path}");}
+    let mut data=Vec::new();
+    (&mut f).take(MAX_ENTRY+1).read_to_end(&mut data)?;
+    if data.len() as u64>MAX_ENTRY {bail!("3MF entry exceeds size limit");}
+    Ok(Some(data))
+}
+fn matrix(value:Option<&str>, unit:f32)->Result<Mat4> {
+    let Some(s)=value else{return Ok(Mat4::IDENTITY)};
+    let a:Vec<f32>=s.split_whitespace().map(str::parse::<f32>).collect::<std::result::Result<_,_>>()?;
+    if a.len()!=12 || a.iter().any(|x|!x.is_finite()) {bail!("Invalid 3MF transform");}
+    Ok(Mat4::from_cols(Vec4::new(a[0],a[1],a[2],0.),Vec4::new(a[3],a[4],a[5],0.),Vec4::new(a[6],a[7],a[8],0.),Vec4::new(a[9]*unit,a[10]*unit,a[11]*unit,1.)))
+}
+fn reference(n:Node<'_,'_>, path:&str, unit:f32)->Result<Reference> {
+    Ok(Reference{path:match attr_local(n,"path"){Some(p)=>package_path(path,p)?,None=>path.to_owned()},id:req(n,"objectid")?,matrix:matrix(n.attribute("transform"),unit)?})
+}
+fn parse_part(data:&[u8], path:&str)->Result<Part> {
+    let xml=Document::parse(std::str::from_utf8(data)?)?;
+    let root=xml.root_element();
+    if !tag(root,"model") {bail!("Not a 3MF model document: {path}");}
+    let unit=match root.attribute("unit").unwrap_or("millimeter") {"micron"=>0.001,"millimeter"=>1.,"centimeter"=>10.,"inch"=>25.4,"foot"=>304.8,"meter"=>1000.,s=>bail!("Unknown 3MF unit {s}")};
+    let mut part=Part{unit,objects:HashMap::new(),colors:HashMap::new(),build:vec![],metadata:BTreeMap::new()};
+    for n in root.children().filter(|&n|tag(n,"metadata")) {if let Some(name)=n.attribute("name"){part.metadata.insert(name.to_owned(),n.text().unwrap_or("").to_owned());}}
+    if let Some(res)=child(root,"resources") {for n in res.children().filter(|x|x.is_element()) {
+        match n.tag_name().name() {
+            "basematerials"|"colorgroup"=>{
+                let mut colors=Vec::new();
+                for c in n.children().filter(|&c|tag(c,"base")||tag(c,"color")) { colors.push(c.attribute("displaycolor").or_else(||c.attribute("color")).and_then(hex_color).unwrap_or(NEUTRAL)); }
+                part.colors.insert(req(n,"id")?,colors);
+            },
+            "object"=>{
+                let id=req(n,"id")?;
+                let mut obj=Object{name:n.attribute("name").unwrap_or("").into(),pid:opt(n,"pid"),pindex:opt(n,"pindex"),positions:vec![],faces:vec![],components:vec![]};
+                if let Some(mesh)=child(n,"mesh") {
+                    if let Some(vs)=child(mesh,"vertices") {for v in vs.children().filter(|&v|tag(v,"vertex")) {
+                        let p=Vec3::new(req(v,"x")?,req(v,"y")?,req(v,"z")?)*unit;
+                        if !p.is_finite(){bail!("Invalid 3MF vertex");} obj.positions.push(p);
+                    }}
+                    if let Some(ts)=child(mesh,"triangles") {for t in ts.children().filter(|&t|tag(t,"triangle")) {
+                        let v:[usize;3]=[req(t,"v1")?,req(t,"v2")?,req(t,"v3")?];
+                        if v.iter().any(|&i|i>=obj.positions.len()){bail!("3MF triangle index out of bounds");}
+                        if obj.faces.len()>=MAX_TRIANGLES {bail!("3MF mesh exceeds triangle limit");}
+                        obj.faces.push(Face{v,pid:opt(t,"pid"),prop:[opt(t,"p1"),opt(t,"p2"),opt(t,"p3")],paint:attr_local(t,"paint_color").or_else(||attr_local(t,"mmu_segmentation")).filter(|s|!s.is_empty()).map(str::to_owned)});
+                    }}
+                }
+                if let Some(cs)=child(n,"components") {for c in cs.children().filter(|&c|tag(c,"component")) {obj.components.push(reference(c,path,unit)?);}}
+                if part.objects.insert(id,obj).is_some(){bail!("Duplicate 3MF object id {id}");}
+            },_=>{}
+        }
+    }}
+    if let Some(build)=child(root,"build") {for n in build.children().filter(|&n|tag(n,"item")) {part.build.push(reference(n,path,unit)?);}}
+    Ok(part)
+}
+fn value_string(v:&Value)->String { match v {Value::String(s)=>s.clone(),Value::Array(a)=>a.iter().map(value_string).collect::<Vec<_>>().join(", "),_=>v.to_string()} }
+fn values(v:Option<&Value>)->Vec<String> {match v {Some(Value::Array(a))=>a.iter().map(value_string).collect(),Some(Value::String(s))=>s.split(';').map(str::to_owned).collect(),Some(v)=>vec![value_string(v)],None=>vec![]}}
+fn parse_settings(data:&[u8], project:&mut Project)->Result<()> {
+    let json:Value=serde_json::from_slice(data)?;
+    let map=json.as_object().context("Expected project settings object")?;
+    for (k,v) in map {project.settings.insert(k.clone(),value_string(v));}
+    let colors=values(map.get("filament_colour").or_else(||map.get("filament_color")).or_else(||map.get("extruder_colour")));
+    let kinds=values(map.get("filament_type")); let profiles=values(map.get("filament_settings_id"));
+    for i in 0..colors.len().max(kinds.len()).max(profiles.len()).min(128) {
+        project.filaments.push(Filament{color:colors.get(i).and_then(|s|hex_color(s)),kind:kinds.get(i).cloned().unwrap_or_default(),profile:profiles.get(i).cloned().unwrap_or_default()});
+    }
+    Ok(())
+}
+fn meta(n:Node<'_,'_>, key:&str)->Option<String> { n.children().find(|&c|tag(c,"metadata")&&c.attribute("key")==Some(key)).and_then(|c|c.attribute("value")).map(str::to_owned) }
+fn parse_model_settings(data:&[u8],project:&mut Project)->Result<Assignments> {
+    let doc=Document::parse(std::str::from_utf8(data)?)?;
+    let mut a=Assignments::default();
+    for n in doc.root_element().children() {
+        if tag(n,"object") {
+            let Some(id)=opt(n,"id") else{continue};
+            let name=meta(n,"name").unwrap_or_default();
+            let slot=meta(n,"extruder").and_then(|s|s.parse::<usize>().ok()).filter(|&x|x>0);
+            a.objects.insert(id,(name.clone(),slot));
+            for p in n.children().filter(|&p|tag(p,"part")) {
+                if let Some(pid)=opt(p,"id") {
+                    let pname=meta(p,"name").unwrap_or_default();
+                    let ps=meta(p,"extruder").and_then(|s|s.parse::<usize>().ok()).filter(|&x|x>0);
+                    a.parts.insert((id,pid),(pname,ps));
+                    if p.attribute("subtype").is_some_and(|s| matches!(s,"negative_part"|"modifier"|"support_enforcer"|"support_blocker"|"parameter_modifier")) {
+                        a.non_model.insert((id,pid));
+                    }
+                }
+            }
+            for m in n.descendants().filter(|&m|tag(m,"metadata")) {if let (Some(k),Some(v))=(m.attribute("key"),m.attribute("value")) { if project.details.len()<10000 {project.details.push((format!("Object {id} / {k}"),v.into()));}}}
+        } else if tag(n,"plate") {
+            let id=meta(n,"plater_id").unwrap_or_else(||(project.plates.len()+1).to_string());
+            let name=meta(n,"plater_name").unwrap_or_default();
+            let count=n.children().filter(|&c|tag(c,"model_instance")).count();
+            project.plates.push(format!("Plate {id} {name} — {count} instance(s)"));
+        }
+    }
+    Ok(a)
+}
+// Hex stream consumed from the least-significant nibble (right to left).
+// A leaf holds a filament state; a branch holds the edge split pattern.
+fn paint_decode(s:&str, p:[Vec3;3])->Result<Vec<([Vec3;3],usize)>> {
+    if s.len()>65536 {bail!("Paint stream too long");}
+    let mut codes=s.chars().rev().map(|c|c.to_digit(16).map(|x|x as usize));
+    fn next(c:&mut impl Iterator<Item=Option<usize>>)->Result<usize>{c.next().flatten().context("Truncated/invalid paint stream")}
+    fn node(c:&mut impl Iterator<Item=Option<usize>>,p:[Vec3;3],depth:usize,out:&mut Vec<([Vec3;3],usize)>)->Result<()> {
+        if depth>32 || out.len()>=65536 {bail!("Paint subdivision limit exceeded");}
+        let code=next(c)?; let count=code&3;let side=code>>2;
+        if count==0 {
+            let mut state=side;
+            if side==3 {loop {let n=next(c)?;state+=n;if state>127 {bail!("Unsupported paint state");}if n!=15{break;}}}
+            out.push((p,state));return Ok(());
+        }
+        if side>2 || (count==3 && side!=0){bail!("Invalid paint split orientation");}
+        let [a,b,d]=[p[side],p[(side+1)%3],p[(side+2)%3]];
+        let ab=(a+b)*0.5;let bd=(b+d)*0.5;let da=(d+a)*0.5;
+        let children=match count {
+            1=>vec![[a,b,bd],[bd,d,a]],
+            2=>vec![[a,ab,da],[ab,b,da],[b,d,da]],
+            _=>vec![[a,ab,da],[ab,b,bd],[bd,d,da],[ab,bd,da]],
+        };
+        for tri in children.into_iter().rev(){node(c,tri,depth+1,out)?;}
+        Ok(())
+    }
+    let mut out=Vec::new();node(&mut codes,p,0,&mut out)?;
+    if codes.next().is_some(){bail!("Trailing paint data");}Ok(out)
+}
+fn slot_color(project:&Project,slot:usize)->Option<Color>{slot.checked_sub(1).and_then(|i|project.filaments.get(i)).and_then(|f|f.color)}
+fn yup(v:Vec3)->Vec3 {Vec3::new(v.x,v.z,-v.y)}
+struct Builder<'a> {parts:&'a HashMap<String,Part>,assign:&'a Assignments, project:&'a mut Project, meshes:Vec<Mesh>,warnings:HashSet<String>, active:HashSet<(String,u32)>}
+impl Builder<'_> {
+    fn walk(&mut self, r:&Reference, parent:Mat4, root:u32, inherited:Option<usize>, label:&str, depth:usize)->Result<()> {
+        if depth>64 || self.meshes.len()>10000 {bail!("3MF assembly exceeds limits");}
+        let key=(r.path.clone(),r.id);
+        if !self.active.insert(key.clone()){bail!("Cyclic 3MF component references");}
+        let parts=self.parts;
+        let part=parts.get(&r.path).with_context(||format!("Missing 3MF part {}",r.path))?;
+        let obj=part.objects.get(&r.id).with_context(||format!("Missing 3MF object {} in {}",r.id,r.path))?;
+        let world=parent*r.matrix;
+        let assignments=self.assign;
+        let assign=assignments.parts.get(&(root,r.id));
+        let slot=assign.and_then(|x|x.1).or(inherited);
+        let name=assign.map(|x|x.0.as_str()).filter(|x|!x.is_empty()).or_else(||(!obj.name.is_empty()).then_some(obj.name.as_str())).unwrap_or(label);
+        if !obj.faces.is_empty(){
+            if assignments.non_model.contains(&(root,r.id)) {
+                self.warnings.insert("Non-model slicer parts (modifiers, supports or negative volumes) are not rendered; boolean cuts are not evaluated.".into());
+            } else {self.mesh(obj,part,world,slot,name)?;}
+        }
+        for c in &obj.components {self.walk(c,world,root,slot,name,depth+1)?;}
+        self.active.remove(&key);Ok(())
+    }
+    fn mesh(&mut self,obj:&Object,part:&Part,world:Mat4,slot:Option<usize>,name:&str)->Result<()> {
+        let normal_matrix=Mat3::from_mat4(world);let det=normal_matrix.determinant();
+        if !det.is_finite()||det.abs()<1e-20 {bail!("Singular 3MF transform");}
+        let nmat=normal_matrix.inverse().transpose();
+        let mut mesh=Mesh{name:if name.is_empty(){format!("3MF object {}",self.meshes.len()+1)}else{name.into()},vertices:vec![],indices:vec![],material:0};
+        let mut normals=vec![Vec3::ZERO;obj.positions.len()];
+        for f in &obj.faces {
+            let p=f.v.map(|i|obj.positions[i]);
+            let n=(p[1]-p[0]).cross(p[2]-p[0]).normalize_or_zero();
+            for i in 0..3 {
+                let a=(p[(i+1)%3]-p[i]).normalize_or_zero();let b=(p[(i+2)%3]-p[i]).normalize_or_zero();
+                let angle=a.dot(b).clamp(-1.,1.).acos();normals[f.v[i]]+=n*angle;
+            }
+        }
+        let mut cached:HashMap<(usize,Color,[u32;3]),u32>=HashMap::new();
+        let transform=|p:Vec3,n:Vec3,c:Color|Vertex{p:yup(world.transform_point3(p)).to_array(),n:yup((nmat*n).normalize_or_zero()).to_array(),uv:[0.;2],color:color_linear(c)};
+        for f in &obj.faces {
+            self.project.source_faces+=1;
+            let p=f.v.map(|i|obj.positions[i]);
+            let flat=(p[1]-p[0]).cross(p[2]-p[0]).normalize_or_zero();
+            let corner_normals=f.v.map(|i|{let n=normals[i].normalize_or_zero();if n.dot(flat)<0.7071068{flat}else{n}});
+            let base_slot=slot.or_else(||(!self.project.filaments.is_empty()).then_some(1));
+            let base_color=base_slot.and_then(|s|slot_color(self.project,s));
+            if base_slot.is_some() && base_color.is_none(){self.warnings.insert("Some filament slots have no stored color; using 3MF material or neutral color.".into());}
+            let pid=f.pid.or(obj.pid);let first=f.prop[0].or(obj.pindex).unwrap_or(0);
+            let cols:[Color;3]=std::array::from_fn(|i| {
+                let color=pid.and_then(|id|part.colors.get(&id)).and_then(|cs|cs.get(f.prop[i].unwrap_or(first))).copied();
+                if slot.is_some() {base_color.or(color).unwrap_or(NEUTRAL)} else {color.or(base_color).unwrap_or(NEUTRAL)}
+            });
+            if pid.is_some_and(|id|!part.colors.contains_key(&id)) && base_color.is_none(){self.warnings.insert("Unsupported 3MF material resource (e.g. texture or composite); using neutral color.".into());}
+            let mut leaves=None;
+            if let Some(s)=&f.paint {
+                self.project.painted_faces+=1;
+                match paint_decode(s,p) {Ok(v)=>leaves=Some(v),Err(_)=>{self.warnings.insert("Some paint data could not be decoded; using base colors for those faces.".into());}}
+            }
+            // Share vertices at uniform/original faces, preserving hard color boundaries.
+            if leaves.as_ref().is_none_or(|v|v.len()==1) {
+                let state=leaves.as_ref().and_then(|v|v.first()).map(|x|x.1).unwrap_or(0);
+                let painted=slot_color(self.project,state);
+                if state>0&&painted.is_none(){self.warnings.insert("Paint references a missing filament color; using the base color.".into());}
+                let mut idx=[0u32;3];
+                for i in 0..3 {let vi=f.v[i];let color=painted.unwrap_or(cols[i]);let n=corner_normals[i];let v=*cached.entry((vi,color,n.to_array().map(f32::to_bits))).or_insert_with(||{let id=mesh.vertices.len() as u32;mesh.vertices.push(transform(p[i],n,color));id});idx[i]=v;}
+                if det<0.{idx.swap(1,2);}mesh.indices.extend(idx);
+                self.project.rendered_faces+=1;
+            } else if let Some(leaves)=leaves {
+                if self.project.rendered_faces+leaves.len()>MAX_TRIANGLES {bail!("3MF painted geometry exceeds 12 million triangles");}
+                // Subdivision occurs on the original surface, not via a texture approximation.
+                let e0=p[1]-p[0];let e1=p[2]-p[0];let d00=e0.dot(e0);let d01=e0.dot(e1);let d11=e1.dot(e1);let denom=d00*d11-d01*d01;
+                for (tri,state) in leaves {
+                    let color=slot_color(self.project,state);
+                    if state>0&&color.is_none(){self.warnings.insert("Paint references a missing filament color; using the base color.".into());}
+                    let start=mesh.vertices.len() as u32;
+                    for q in tri {let d=q-p[0];let (u,v)=if denom.abs()>1e-30 {((d11*d.dot(e0)-d01*d.dot(e1))/denom,(d00*d.dot(e1)-d01*d.dot(e0))/denom)}else{(0.,0.)};let n=(corner_normals[0]*(1.-u-v)+corner_normals[1]*u+corner_normals[2]*v).normalize_or_zero();mesh.vertices.push(transform(q,if n==Vec3::ZERO{flat}else{n},color.unwrap_or(cols[0])));}
+                    mesh.indices.extend(if det<0.{[start,start+2,start+1]}else{[start,start+1,start+2]});self.project.rendered_faces+=1;
+                }
+            }
+            if self.project.rendered_faces>MAX_TRIANGLES {bail!("3MF geometry exceeds 12 million triangles");}
+        }
+        if !mesh.indices.is_empty(){self.meshes.push(mesh);}Ok(())
+    }
+}
+fn thumbnail(z:&mut ZipArchive<File>,name:&str)->Option<image::RgbaImage>{
+    let bytes=read_entry(z,name).ok()??;
+    let reader=image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?;
+    let (w,h)=reader.into_dimensions().ok()?;
+    if w==0||h==0||u64::from(w)*u64::from(h)>16_000_000{return None;}
+    let im=image::load_from_memory(&bytes).ok()?;
+    Some(im.thumbnail(640,640).to_rgba8())
+}
+pub fn load(path:&Path)->Result<(Model,Project)> {
+    let mut z=ZipArchive::new(File::open(path)?)?;
+    let mut root="3D/3dmodel.model".to_owned(); let mut cover=None;
+    if let Some(bytes)=read_entry(&mut z,"_rels/.rels")? {
+        let doc=Document::parse(std::str::from_utf8(&bytes)?)?;
+        for n in doc.descendants().filter(|&n|tag(n,"Relationship")) {
+            if n.attribute("TargetMode")==Some("External"){continue;}
+            if let (Some(ty),Some(t))=(n.attribute("Type"),n.attribute("Target")) {
+                if ty.ends_with("/3dmodel"){root=package_path("",t)?;}
+                else if ty.ends_with("/metadata/thumbnail"){cover=Some(package_path("",t)?);}
+            }
+        }
+    }
+    let mut parts=HashMap::new();let mut todo=vec![root.clone()];let mut bytes_total=0usize;
+    while let Some(p)=todo.pop() {
+        if parts.contains_key(&p){continue;}
+        if parts.len()>=1024{bail!("Too many 3MF model parts");}
+        let data=read_entry(&mut z,&p)?.with_context(||format!("3MF model part not found: {p}"))?;
+        bytes_total+=data.len();if bytes_total>512*1024*1024{bail!("3MF model data exceeds 512 MiB");}
+        let parsed=parse_part(&data,&p).with_context(||format!("Reading {p}"))?;
+        for r in parsed.build.iter().chain(parsed.objects.values().flat_map(|o|o.components.iter())) {if r.path!=p {todo.push(r.path.clone());}}
+        parts.insert(p,parsed);
+    }
+    let rp=&parts[&root];
+    let mut project=Project{metadata:rp.metadata.clone(),..Default::default()};
+    let mut warnings=Vec::new();
+    if parts.values().any(|p|p.unit!=rp.unit){warnings.push("3MF contains mixed model-part units; verify assembly placement.".into());}
+    if let Some(data)=read_entry(&mut z,"Metadata/project_settings.config")? {if let Err(e)=parse_settings(&data,&mut project){warnings.push(format!("Project settings unavailable: {e}"));}}
+    let mut assignments=Assignments::default();
+    if let Some(data)=read_entry(&mut z,"Metadata/model_settings.config")? {match parse_model_settings(&data,&mut project){Ok(a)=>assignments=a,Err(e)=>warnings.push(format!("Object settings unavailable: {e}"))}}
+    if let Some(data)=read_entry(&mut z,"Metadata/slice_info.config")? {
+        match std::str::from_utf8(&data).ok().and_then(|s|Document::parse(s).ok()) {
+            Some(doc)=>for (i,plate) in doc.descendants().filter(|&n|tag(n,"plate")).enumerate() {
+                let id=meta(plate,"index").or_else(||meta(plate,"plater_id")).unwrap_or_else(||(i+1).to_string());
+                for n in plate.children().filter(|n|n.is_element()) {
+                    if tag(n,"metadata") {if let (Some(k),Some(v))=(n.attribute("key"),n.attribute("value")){project.slice_details.push((format!("Plate {id} / {k}"),v.into()));}}
+                    else if tag(n,"filament") {let slot=n.attribute("id").unwrap_or("?");for a in n.attributes(){if a.name()!="id" {project.slice_details.push((format!("Plate {id} / Filament {slot} / {}",a.name()),a.value().into()));}}}
+                }
+            },None=>warnings.push("Unable to read stored slice information.".into())
+        }
+    }
+    let profile_cover=project.metadata.iter().find(|(k,_)|k.rsplit(':').next()==Some("ProfileCover")).and_then(|(_,v)|package_path("",v).ok());
+    project.thumbnail=profile_cover.as_deref().and_then(|p|thumbnail(&mut z,p)).or_else(||cover.as_deref().and_then(|p|thumbnail(&mut z,p))).or_else(||thumbnail(&mut z,"Metadata/plate_1.png"));
+    let mut builder=Builder{parts:&parts,assign:&assignments,project:&mut project,meshes:vec![],warnings:HashSet::new(),active:HashSet::new()};
+    for r in &rp.build {
+        let (name,slot)=assignments.objects.get(&r.id).map(|(n,s)|(n.as_str(),*s)).unwrap_or(("",None));
+        builder.walk(r,Mat4::IDENTITY,r.id,slot,name,0)?;
+    }
+    let Builder{meshes,warnings:extra,..}=builder;
+    warnings.extend(extra);warnings.sort();
+    if meshes.is_empty(){bail!("3MF has no supported build mesh (sliced G-code-only projects are not geometry files)");}
+    let mut model=Model{name:path.file_name().unwrap_or_default().to_string_lossy().into_owned(),meshes,materials:vec![Material{color:[1.;4],..Default::default()}],dimensions:Vec3::ZERO,warnings};
+    model.normalize()?;Ok((model,project))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn paint_states_and_splits(){
+        let p=[Vec3::ZERO,Vec3::X,Vec3::Y];
+        for (s,n) in [("0",0),("4",1),("8",2),("0C",3),("1C",4),("0FC",18)] {assert_eq!(paint_decode(s,p).unwrap()[0].1,n);}
+        let a=paint_decode("481",p).unwrap();assert_eq!(a.len(),2);assert_eq!((a[0].1,a[1].1),(2,1));
+        assert_eq!(a[0].0,[Vec3::new(0.5,0.5,0.),Vec3::Y,Vec3::ZERO]);
+        for s in ["1","D","4F","04","Z"] {assert!(paint_decode(s,p).is_err(),"{s}");}
+    }
+    #[test] fn transform_and_paths(){let t=matrix(Some("1 0 0 0 1 0 0 0 1 2 3 4"),25.4).unwrap();assert!((t.transform_point3(Vec3::ZERO)-Vec3::new(50.8,76.2,101.6)).length()<0.001);assert_eq!(package_path("3D/root.model","Objects/a.model").unwrap(),"3D/Objects/a.model");assert_eq!(package_path("3D/root.model","/3D/a.model").unwrap(),"3D/a.model");}
+    #[test] fn standard_materials_fixture(){
+        let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/standard_materials.3mf");
+        let (m,p)=load(&path).unwrap();assert_eq!(p.rendered_faces,4);assert!(p.filaments.is_empty());
+        assert!((m.dimensions.x-10.).abs()<0.001);assert!(m.meshes[0].vertices.iter().any(|v|v.color[2]>0.9&&v.color[0]<0.1));
+    }
+    #[test] fn fixture_import(){
+        let p=Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/painted_project.3mf");
+        let (m,p)=load(&p).unwrap();assert_eq!(p.source_faces,4);assert_eq!(p.painted_faces,2);assert_eq!(p.rendered_faces,5);assert_eq!(p.filaments.len(),2);assert_eq!(p.plates.len(),1);
+        assert_eq!(m.meshes.len(),1);assert!((m.dimensions.x-10.).abs()<0.001);assert!(m.meshes[0].vertices.iter().any(|v|v.color[0]>0.9&&v.color[2]<0.1));assert!(m.meshes[0].vertices.iter().any(|v|v.color[2]>0.9&&v.color[0]<0.1));
+    }
+}

@@ -1,4 +1,4 @@
-# Native3D Viewer — Phase 2 (v0.3.2 experimental)
+# Native3D Viewer — Phase 2 (v0.4.0 experimental)
 
 Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
 
@@ -65,7 +65,7 @@ FPS is **application render-update cadence**, including event scheduling and pos
 - Assimp importer runs on a separate thread. A successful import is uploaded once to device-local buffers; source CPU mesh data is released afterwards.
 - Indexed triangle drawing and texture caching. CPU-generated mipmaps. Textures larger than device max or 8192 are downsampled proportionally. Nearest and linear sampler choices.
 - Offscreen RGBA and depth target, composited via egui's native wgpu texture path. There is no GPU-to-CPU readback during ordinary viewing (only for PNG capture), nor per-frame mesh reupload. When static, 3D scene is not redrawn unless state or viewport changes. GUI may still repaint independently.
-- Diffuse/base-color, per-vertex color and external/embedded textures. Alpha mask and approximate alpha blend; transparent meshes sorted by bounds center (not per triangle). Alpha cutoff inferred for legacy textures, glTF mode read when available. No complete PBR, normal/specular maps, HDRI, MSAA, separate opacity maps, UV transforms, sampler wrap modes, animation, CAD/BIM or 3D model export yet. Mipmap filtering may alter thin alpha masks. Some unusual texture formats or paths may fail. Geometry can be rendered two-sided; back-face culling is not enabled. Assimp pretransform can merge meshes and duplicates instances. This is a static preview, not a fidelity-certified renderer.
+- Diffuse/base-color, per-vertex color and external/embedded textures. Alpha mask and approximate alpha blend; transparent meshes sorted by bounds center (not per triangle). Alpha cutoff inferred for legacy textures, glTF mode read when available. No complete PBR, normal/specular maps, HDRI, MSAA, separate opacity maps, UV transforms, sampler wrap modes, animation, full CAD/BIM coverage or 3D model export yet. Mipmap filtering may alter thin alpha masks. Some unusual texture formats or paths may fail. Geometry can be rendered two-sided; back-face culling is not enabled. Assimp pretransform can merge meshes and duplicates instances. This is a static preview, not a fidelity-certified renderer.
 - OBJ, STL, GLTF/GLB, FBX and 3DS are target formats. Additional extensions offered in the dialog rely on Assimp and have not been tested. Point clouds and lines are not supported.
 - Model fixtures in `examples/` are generated synthetic files: external PNG + OBJ/MTL, GLB embedded texture, binary STL and simple 3DS. Rust unit tests verify import and basic geometry and texture availability, not actual GPU pixels. No FBX sample is included.
 
@@ -76,3 +76,31 @@ FPS is **application render-update cadence**, including event scheduling and pos
 - asset-importer/Assimp: https://github.com/Latias94/asset-importer and https://github.com/assimp/assimp
 
 Review dependency license notices before distributing compiled releases. This experiment is provided as source for testing.
+
+## v0.4.0 — experimental 3MF and STEP support
+
+Native3D remains a viewer, not a slicer. Open `.3mf`, `.step` and `.stp` normally, through drag-and-drop or folder navigation. Import runs on the existing background loader. The viewport renderer, WGSL, GPU resource upload, captures and benchmark are unchanged from v0.3.2.
+
+### 3MF
+
+A dedicated ZIP/XML reader resolves the main model relationship, build items, nested component references (including external *package parts*, never network URLs), instance transforms, units, base materials and color groups. Bambu Studio/Orca project metadata supplies filament RGB colors and object/part extruder assignments. The triangle paint decoder reads full-face states and recursively subdivided face states from `paint_color` (also recognizes `mmu_segmentation`); color boundaries become geometry at import time, using indexed vertices wherever possible. Source Z-up positions become viewer Y-up and dimensions are displayed in millimeters. Color inputs are converted from sRGB to linear for the existing shader. Select Unlit for unshaded colors.
+
+Select **Project...** in the info panel to inspect the saved model/profile title, description, author, thumbnail, filament slots, plates, raw print settings (with a text filter), object settings and saved slicing statistics if present. No profile is applied to a printer; no G-code is executed, no slicing or network fetch occurs. All build items are displayed at saved transforms (not a slicer-style per-plate workspace). The project stays read-only.
+
+Limitations: support is experimental, not a full implementation of all 3MF extensions. Texture2D, composite/mixed materials, alpha/translucency, ColorMix, support/seam painting, negative volumes/boolean subtraction, separate plate switching, project-specific layer rules, Prusa profile/palette files and G-code-only archives are not implemented. Missing paint palettes and invalid paint streams produce warnings with a base-color fallback. Known slicer-only modifier volumes are excluded rather than evaluated. Multi-file packages with mixed units and unfamiliar Bambu variants need validation. Very large XML and painted geometry have explicit limits (256 MiB per archive entry, 512 MiB total model XML, 12 million rendered triangles). No archive contents are extracted to disk. The reported 3MF triangle count can grow with paint subdivision. The project window reports both source and rendered counts.
+
+### STEP
+
+Uses `step_link = 0.6.0` (MIT OR Apache-2.0), a pure Rust B-rep parser/tessellator, without Bevy, OpenCascade, WebView or extra CAD DLLs. Uses the library's nominal 0.01 mm curve deflection, imports mesh normals and available face/solid colors, and converts units to mm and Z-up to Y-up. CAD assembly transforms, unusual surfaces, holes and complex topology may be incomplete; warnings are shown for unsupported faces reported by the reader. No exact CAD measurement or editing is provided. Some tessellator diagnostics may only be logged by the dependency. For parts that do not open correctly, compare with the original CAD model. STEP files are imported as static triangle meshes; there is no continuous tessellation during navigation.
+
+### Test files / CI
+
+- `examples/painted_project.3mf`: synthetic 10 mm tetrahedron, internal component file, 2 filaments, one fully painted triangle, one subdivided triangle. Expected: 4 original triangles, 2 paint-coded triangles, 5 rendered triangles, red and blue, one plate and sample profile. Includes a synthetic thumbnail.
+- `examples/standard_materials.3mf`: ordinary 3MF with base material colors and centimeter units; expected 10 mm dimensions and 4 triangles.
+- `examples/cube_10mm.step`: synthetic planar B-rep cube for manual import testing; expected 10 mm per axis and 12 triangles.
+- Rust unit tests include the 3MF fixtures, paint decoding and transform handling, and STEP library cube tessellation. Existing GitHub Actions executes these alongside existing tests. No Rust toolchain/dependency network was available in the authoring environment; compilation, actual imports and GPU behavior are not locally verified.
+
+References for format behavior (no upstream slicer source files included):
+- 3MF Core: https://github.com/3MFConsortium/spec_core
+- Bambu Studio format and painting representation: https://github.com/bambulab/BambuStudio (Format/bbs_3mf.cpp and TriangleSelector.cpp)
+- STEP reader API: https://docs.rs/step_link/0.6.0/step_link/

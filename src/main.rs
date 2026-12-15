@@ -2,6 +2,9 @@
 mod capture;
 mod gpu;
 mod model;
+mod step;
+mod three_mf;
+mod project_ui;
 
 use eframe::egui;
 use gpu::{Camera, Gpu};
@@ -15,6 +18,7 @@ use std::{
 
 struct Loaded {
     model: model::Model,
+    project: Option<three_mf::Project>,
     ms: f64,
 }
 struct Bench {
@@ -121,9 +125,12 @@ struct Viewer {
     settings: ViewerSettings,
     settings_dirty: bool,
     capture_status: Option<String>,
+    project: Option<three_mf::Project>,
+    project_ui: project_ui::ProjectUi,
+    metric_model: bool,
 }
 const EXTENSIONS: &[&str] = &[
-    "obj", "stl", "gltf", "glb", "fbx", "3ds", "dae", "ply", "off", "3mf", "x",
+    "obj", "stl", "gltf", "glb", "fbx", "3ds", "dae", "ply", "off", "3mf", "step", "stp", "x",
     "lwo", "md2", "md3", "md5mesh", "smd", "ase", "ac", "blend", "bvh", "ms3d",
 ];
 impl Viewer {
@@ -171,6 +178,9 @@ impl Viewer {
             settings,
             settings_dirty: false,
             capture_status: None,
+            project: None,
+            project_ui: Default::default(),
+            metric_model: false,
         };
         if let Some(path) = initial {
             v.open(path, &cc.egui_ctx)
@@ -182,7 +192,7 @@ impl Viewer {
     fn launch(
         &mut self,
         ctx: &egui::Context,
-        task: impl FnOnce() -> anyhow::Result<model::Model> + Send + 'static,
+        task: impl FnOnce() -> anyhow::Result<(model::Model, Option<three_mf::Project>)> + Send + 'static,
     ) {
         let (tx, rx) = mpsc::channel();
         self.loading = Some(rx);
@@ -193,8 +203,9 @@ impl Viewer {
         std::thread::spawn(move || {
             let start = Instant::now();
             let result = task()
-                .map(|model| Loaded {
+                .map(|(model, project)| Loaded {
                     model,
+                    project,
                     ms: start.elapsed().as_secs_f64() * 1000.,
                 })
                 .map_err(|e| format!("{e:#}"));
@@ -204,11 +215,17 @@ impl Viewer {
     }
     fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
         self.current = Some(path.clone());
-        self.launch(ctx, move || model::load(&path));
+        self.launch(ctx, move || {
+            match path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+                "3mf" => three_mf::load(&path).map(|(model, project)| (model, Some(project))),
+                "step" | "stp" => step::load(&path).map(|model| (model, None)),
+                _ => model::load(&path).map(|model| (model, None)),
+            }
+        });
     }
     fn demo(&mut self, n: u32, m: u32, ctx: &egui::Context) {
         self.current = None;
-        self.launch(ctx, move || Ok(model::torus(n, m)));
+        self.launch(ctx, move || Ok((model::torus(n, m), None)));
     }
     fn poll_load(&mut self) {
         let result = match &self.loading {
@@ -232,6 +249,9 @@ impl Viewer {
                         self.error = Some(e.to_string());
                         return;
                     }
+                    self.metric_model = loaded.project.is_some() || m.name.to_ascii_lowercase().ends_with(".step") || m.name.to_ascii_lowercase().ends_with(".stp");
+                    self.project = loaded.project;
+                    self.project_ui = Default::default();
                     self.import_ms = loaded.ms;
                     self.upload_ms = start.elapsed().as_secs_f64() * 1000.;
                     self.triangles = m.meshes.iter().map(|x| x.indices.len() / 3).sum();
@@ -426,17 +446,17 @@ impl eframe::App for Viewer {
             if let Some(p) = dropped {
                 self.open(p, ctx);
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
+            if !self.project_ui.open && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Home)) {
                 self.cam = Camera {
                     ortho: self.cam.ortho,
                     ..Camera::default()
                 };
                 self.dirty = true;
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+            if !self.project_ui.open && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
                 self.adjacent(1, ctx);
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+            if !self.project_ui.open && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
                 self.adjacent(-1, ctx);
             }
         }
@@ -539,12 +559,15 @@ impl eframe::App for Viewer {
                 ui.label(&self.adapter);
                 ui.separator();
                 ui.label(&self.title);
+                if self.project.is_some() && ui.add_enabled(!locked,egui::Button::new("Project...")).clicked() {
+                    self.project_ui.open = true;
+                }
                 ui.label(format!("Triangles: {}", self.triangles));
                 ui.label(format!("Vertices: {}", self.vertices));
                 ui.label(format!("Draw meshes: {}", self.names.len()));
                 ui.label(format!(
-                    "Size: {:.3} x {:.3} x {:.3} (source units)",
-                    self.dimensions[0], self.dimensions[1], self.dimensions[2]
+                    "Size: {:.3} x {:.3} x {:.3} ({})",
+                    self.dimensions[0], self.dimensions[1], self.dimensions[2], if self.metric_model {"mm, Y-up"} else {"source units"}
                 ));
                 ui.label(format!(
                     "Asset GPU buffers/textures: {:.1} MiB",
@@ -793,6 +816,9 @@ impl eframe::App for Viewer {
                     );
                 }
             });
+        if let Some(project) = &self.project {
+            self.project_ui.show(ctx, project);
+        }
         self.save_settings_if_needed(ctx);
         if self.spin || self.bench.is_some() {
             ctx.request_repaint();
