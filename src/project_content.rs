@@ -1,4 +1,4 @@
-//! Offline project presentation: never execute HTML or fetch resources.
+//! Native project presentation and opt-in MakerWorld model ID resolution.
 use std::collections::BTreeMap;
 
 pub fn metadata<'a>(data:&'a BTreeMap<String,String>, name:&str)->Option<&'a str>{
@@ -18,33 +18,83 @@ fn numeric_id(s:&str)->Option<u64>{
     let s=s.trim();if s.is_empty()||!s.bytes().all(|b|b.is_ascii_digit()){return None}
     s.parse::<u64>().ok().filter(|&v|v>0)
 }
-// A DSM reference encodes a public numeric model ID. Do not interpret
-// arbitrary alphanumeric cloud IDs or profile IDs as public model IDs.
-fn dsm_id(s:&str)->Option<u64>{
-    let s=s.trim();
-    if s.get(..3).is_some_and(|p|p.eq_ignore_ascii_case("DSM")){numeric_id(&s[3..])}else{None}
+fn china_region(data:&BTreeMap<String,String>)->bool {
+    ["DesignRegion","Region"].iter().find_map(|key|metadata(data,key))
+        .is_some_and(|s|s.trim().eq_ignore_ascii_case("CN"))
 }
-fn cover_dsm_id(s:&str)->Option<u64>{
-    let decoded=decode(s);
-    // MakerWorld CDN path: /makerworld/model/DSM000.../...
-    let (_,tail)=decoded.split_once("/makerworld/model/")?;
-    dsm_id(tail.split(['/', '?', '#']).next()?)
+fn public_model_url(id:u64,china:bool)->String {
+    if china {format!("https://makerworld.com.cn/models/{id}")}
+    else {format!("https://makerworld.com/es/models/{id}")}
 }
 pub fn model_url(data:&BTreeMap<String,String>)->Option<String>{
     for key in ["MakerWorldURL","ModelURL","DesignURL","SourceURL","Website","URL","Origin","Source"]{
         if let Some(url)=metadata(data,key).and_then(http_url){return Some(url)}
     }
-    // Check aliases independently: an opaque DesignId must not hide a
-    // usable DesignModelId or model_id.
-    let keys=["DesignId","DesignModelId","model_id"];
-    let from_makerworld=metadata(data,"Origin").is_some_and(|s|s.to_ascii_lowercase().contains("makerworld"));
-    let id=keys.iter().chain(["DesignerId"].iter()).find_map(|key|metadata(data,key).and_then(dsm_id))
-        .or_else(||["DesignerCover","ProfileCover","Description","ProfileDescription"].iter().find_map(|key|metadata(data,key).and_then(cover_dsm_id)))
-        .or_else(||if from_makerworld {keys.iter().find_map(|key|metadata(data,key).and_then(numeric_id))}else{None});
-    id.map(|id|{
-        let cn=["Region","DesignRegion"].iter().any(|key|metadata(data,key).is_some_and(|s|s.trim().eq_ignore_ascii_case("CN")));
-        format!("https://{}/models/{id}",if cn{"makerworld.com.cn"}else{"makerworld.com/en"})
-    })
+    // Only use explicitly public IDs. A DesignModelId, profile ID, author ID,
+    // cover filename or DSM-shaped identifier is not proof of a public ID.
+    let id=metadata(data,"MakerWorldModelId").and_then(numeric_id)
+        .or_else(|| if metadata(data,"Origin").is_some_and(|s|s.to_ascii_lowercase().contains("makerworld")) {
+            metadata(data,"model_id").and_then(numeric_id)
+        } else {None});
+    id.map(|id|public_model_url(id,china_region(data)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MakerWorldLookup {
+    id:String,
+    china:bool,
+}
+impl MakerWorldLookup {
+    pub fn from_metadata(data:&BTreeMap<String,String>)->Option<Self> {
+        // Bambu exports DesignModelId in downloaded profiles; older files
+        // can use DesignId. Never use DesignProfileId or DesignerUserId.
+        let id=["DesignModelId","DesignId","DesignerId"].iter()
+            .filter_map(|key|metadata(data,key)).map(str::trim)
+            .find(|id| !id.is_empty() && id.len()<=128 &&
+                id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'))?;
+        let china=if id.get(..2).is_some_and(|p|p.eq_ignore_ascii_case("CN")) {true}
+            else if id.get(..2).is_some_and(|p|p.eq_ignore_ascii_case("US")) {false}
+            else {china_region(data)};
+        Some(Self{id:id.to_owned(),china})
+    }
+    pub fn endpoint(&self)->String {
+        let host=if self.china {"api.bambulab.cn"} else {"api.bambulab.com"};
+        format!("https://{host}/v1/design-service/model/{}",self.id)
+    }
+    fn parse_response(&self,bytes:&[u8])->anyhow::Result<String> {
+        let value:serde_json::Value=serde_json::from_slice(bytes)?;
+        let id=value.get("id").and_then(|v|v.as_u64().or_else(||v.as_str().and_then(numeric_id)))
+            .filter(|&id|id>0).ok_or_else(||anyhow::anyhow!("No positive public model ID in response"))?;
+        Ok(public_model_url(id,self.china))
+    }
+    pub fn cached(&self)->Option<String> {
+        lookup_cache().lock().ok()?.get(&self.endpoint()).cloned()
+    }
+    /// Call on a worker thread only, after explicit user action or opt-in.
+    pub fn resolve(&self)->anyhow::Result<String> {
+        use std::{io::Read,time::Duration};
+        if let Some(url)=self.cached(){return Ok(url)}
+        let response=ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
+            .redirects(0).build().get(&self.endpoint())
+            .set("Accept","application/json").call()?;
+        anyhow::ensure!(response.status()==200,"Unexpected HTTP status {}",response.status());
+        const MAX_RESPONSE:u64=4*1024*1024;
+        let mut bytes=Vec::new();
+        response.into_reader().take(MAX_RESPONSE+1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() as u64<=MAX_RESPONSE,"MakerWorld response exceeds 4 MiB");
+        let url=self.parse_response(&bytes)?;
+        if let Ok(mut cache)=lookup_cache().lock(){
+            if cache.len()>=256{cache.clear();}
+            cache.insert(self.endpoint(),url.clone());
+        }
+        Ok(url)
+    }
+}
+fn lookup_cache()->&'static std::sync::Mutex<BTreeMap<String,String>> {
+    static CACHE:std::sync::OnceLock<std::sync::Mutex<BTreeMap<String,String>>>=std::sync::OnceLock::new();
+    CACHE.get_or_init(||std::sync::Mutex::new(BTreeMap::new()))
 }
 
 /// Explicit user-initiated fallback, not a resolved source URL.
@@ -159,16 +209,30 @@ mod tests{
     #[test]fn paragraph_wrapped_list_items(){assert_eq!(description("<ol><li><p>First</p></li><li><p>Second</p></li></ol>"),"1. First\n2. Second");}
     #[test]fn html_ignores_scripts(){assert_eq!(description("<p>A</p><script>window.alert(1)</script><p>B</p>"),"A\n\nB");}
     #[test]fn gallery_excludes_generated_assets(){assert_eq!(picture_group("Auxiliaries/Model Pictures/a.jpg"),Some(0));assert_eq!(picture_group("Auxiliaries/Profile Pictures/b.PNG"),Some(1));for s in ["Metadata/plate_1.png","Auxiliaries/.thumbnails/thumbnail_3mf.png","Auxiliaries/Assembly Guide/a.jpg","Auxiliaries/Model Pictures/../x.png"]{assert_eq!(picture_group(s),None);}}
-    #[test]fn source_link_aliases_and_cover_paths(){
+    #[test]fn cup_metadata_resolves_only_via_public_id_response(){
         let mut m=BTreeMap::new();
-        m.insert("DesignId".into(),"opaque-cloud-id".into());
-        m.insert("DesignModelId".into(),"DSM000456".into());
-        assert_eq!(model_url(&m).as_deref(),Some("https://makerworld.com/en/models/456"));
-        m.remove("DesignModelId");
+        for (k,v) in [("DesignModelId","US3adc3cfb0272d6"),("DesignProfileId","667938960"),("DesignRegion","US"),("DesignerUserId","2892347005"),("DesignerCover","d3a60533f6acb3bf.png"),("Origin","original")]{m.insert(k.into(),v.into());}
         assert!(model_url(&m).is_none());
-        m.insert("DesignerCover".into(),"https://makerworld.bblmw.com/makerworld/model/DSM000789/photo.jpg".into());
-        m.insert("DesignRegion".into(),"CN".into());
-        assert_eq!(model_url(&m).as_deref(),Some("https://makerworld.com.cn/models/789"));
+        let lookup=MakerWorldLookup::from_metadata(&m).unwrap();
+        assert_eq!(lookup.endpoint(),"https://api.bambulab.com/v1/design-service/model/US3adc3cfb0272d6");
+        // Fixture uses the public ID supplied by the user, not a live API response.
+        assert_eq!(lookup.parse_response(br#"{"id":2543472}"#).unwrap(),"https://makerworld.com/es/models/2543472");
+        for bad in [br#"{"id":0}"#.as_slice(),br#"{"profileId":667938960}"#,br#"{"id":-1}"#,br#"{"id":"https://evil.example/"}"#,b"<html>"]{assert!(lookup.parse_response(bad).is_err());}
+        m.remove("DesignModelId");assert!(MakerWorldLookup::from_metadata(&m).is_none());
     }
-    #[test]fn source_links_are_explicit_or_dsm(){let mut m=BTreeMap::new();m.insert("DesignId".into(),"DSM000123".into());assert_eq!(model_url(&m).as_deref(),Some("https://makerworld.com/en/models/123"));m.insert("Origin".into(),"https://www.printables.com/model/42".into());assert_eq!(model_url(&m).as_deref(),Some("https://www.printables.com/model/42"));m.clear();m.insert("Origin".into(),"file:///C:/test".into());assert!(model_url(&m).is_none());}
+    #[test]fn regional_aliases_and_no_path_injection(){
+        let mut m=BTreeMap::new();m.insert("DesignModelId".into(),"../../other".into());
+        m.insert("DesignId".into(),"CNabcdef123456".into());
+        let lookup=MakerWorldLookup::from_metadata(&m).unwrap();
+        assert_eq!(lookup.endpoint(),"https://api.bambulab.cn/v1/design-service/model/CNabcdef123456");
+        assert_eq!(lookup.parse_response(br#"{"id":"123"}"#).unwrap(),"https://makerworld.com.cn/models/123");
+        m.remove("DesignId");assert!(MakerWorldLookup::from_metadata(&m).is_none());
+    }
+    #[test]fn only_explicit_public_sources_are_linked_offline(){
+        let mut m=BTreeMap::new();m.insert("DesignModelId".into(),"DSM000123".into());assert!(model_url(&m).is_none());
+        m.insert("DesignerCover".into(),"https://makerworld.bblmw.com/makerworld/model/DSM000789/photo.jpg".into());assert!(model_url(&m).is_none());
+        m.insert("MakerWorldModelId".into(),"456".into());assert_eq!(model_url(&m).as_deref(),Some("https://makerworld.com/es/models/456"));
+        m.insert("Origin".into(),"https://www.printables.com/model/42".into());assert_eq!(model_url(&m).as_deref(),Some("https://www.printables.com/model/42"));
+        m.clear();m.insert("Origin".into(),"file:///C:/test".into());assert!(model_url(&m).is_none());
+    }
 }

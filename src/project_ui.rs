@@ -1,8 +1,8 @@
-//! Read-only inspection of information already stored in the 3MF archive.
+//! Read-only project inspection, with optional online model ID resolution.
 use crate::three_mf::Project;
 use eframe::egui;
 
-use crate::project_content::{description,metadata,model_url,makerworld_search_url};
+use crate::project_content::{description,metadata,model_url,makerworld_search_url,MakerWorldLookup};
 use std::{borrow::Cow,fs::File,path::Path};
 use anyhow::{Context,Result};
 use zip::ZipArchive;
@@ -128,6 +128,39 @@ impl Gallery {
 }
 
 #[derive(Default)]
+struct LookupState {
+    pending:Option<std::sync::mpsc::Receiver<Result<String,String>>>,
+    error:Option<String>,
+    attempted:bool,
+}
+impl LookupState {
+    fn start(&mut self,ctx:&egui::Context,lookup:MakerWorldLookup){
+        if self.pending.is_some(){return}
+        self.attempted=true;self.error=None;
+        let (tx,rx)=std::sync::mpsc::channel();
+        let ctx=ctx.clone();
+        match std::thread::Builder::new().name("makerworld-lookup".into()).spawn(move||{
+            let result=lookup.resolve().map_err(|e|format!("{e}"));
+            let _=tx.send(result);
+            ctx.request_repaint();
+        }){
+            Ok(_)=>self.pending=Some(rx),
+            Err(e)=>self.error=Some(format!("Could not start lookup: {e}")),
+        }
+    }
+    fn poll(&mut self)->Option<String>{
+        use std::sync::mpsc::TryRecvError;
+        let result=match self.pending.as_ref()?.try_recv(){
+            Ok(result)=>result,
+            Err(TryRecvError::Empty)=>return None,
+            Err(TryRecvError::Disconnected)=>Err("Lookup worker stopped".into()),
+        };
+        self.pending=None;
+        match result{Ok(url)=>Some(url),Err(e)=>{self.error=Some(e);None}}
+    }
+}
+
+#[derive(Default)]
 pub struct ProjectUi {
     pub open: bool,
     tab: usize,
@@ -135,13 +168,20 @@ pub struct ProjectUi {
     model_gallery: Gallery,
     profile_gallery: Gallery,
     text: Option<(String,String,Option<String>)>,
+    lookup: LookupState,
 }
 impl ProjectUi {
-    pub fn show(&mut self, ctx:&egui::Context, p:&Project) {
+    pub fn show(&mut self, ctx:&egui::Context, p:&Project, auto_lookup:&mut bool) {
         if !self.open { return; }
-        if self.text.is_none(){self.text=Some((metadata(&p.metadata,"Description").map(description).unwrap_or_default(),metadata(&p.metadata,"ProfileDescription").map(description).unwrap_or_default(),model_url(&p.metadata)));}
-        let Self{open,tab,filter,model_gallery,profile_gallery,text}=self;
-        let (desc,profile_desc,url)=text.as_ref().expect("project text initialized");
+        let request=MakerWorldLookup::from_metadata(&p.metadata);
+        if self.text.is_none(){self.text=Some((metadata(&p.metadata,"Description").map(description).unwrap_or_default(),metadata(&p.metadata,"ProfileDescription").map(description).unwrap_or_default(),model_url(&p.metadata).or_else(||request.as_ref().and_then(MakerWorldLookup::cached))));}
+        let Self{open,tab,filter,model_gallery,profile_gallery,text,lookup}=self;
+        let (desc,profile_desc,url)=text.as_mut().expect("project text initialized");
+        if let Some(resolved)=lookup.poll(){*url=Some(resolved);}
+        if *auto_lookup && url.is_none() && !lookup.attempted {
+            if let Some(req)=request.clone(){lookup.start(ctx,req);}
+        }
+        if lookup.pending.is_some(){ctx.request_repaint_after(std::time::Duration::from_millis(250));}
         egui::Window::new("3MF Project")
             .open(&mut *open).default_size([780.,680.]).resizable(true)
             .show(ctx,|ui| {
@@ -157,14 +197,25 @@ impl ProjectUi {
                             ui.add_space(8.);
                             let title=metadata(&p.metadata,"Title").or_else(||metadata(&p.metadata,"ProfileTitle")).unwrap_or("Untitled project");
                             let title=html_escape::decode_html_entities(title);
-                            if let Some(url)=url{ui.hyperlink_to(egui::RichText::new(title.as_ref()).heading(),url.as_str()).on_hover_text(url.as_str());}else{
+                            if let Some(resolved)=url.as_ref(){
+                                ui.hyperlink_to(egui::RichText::new(title.as_ref()).heading(),resolved.as_str()).on_hover_text(resolved.as_str());
+                            }else{
                                 ui.heading(title.as_ref());
                                 ui.horizontal_wrapped(|ui|{
-                                    ui.small("Direct source link unavailable.");
+                                    if lookup.pending.is_some(){ui.spinner();ui.small("Resolving MakerWorld model ID...");}
+                                    else if let Some(req)=request.as_ref(){
+                                        if ui.button(if lookup.error.is_some(){"Retry MakerWorld lookup"}else{"Resolve MakerWorld link"})
+                                            .on_hover_text(format!("Sends the stored model ID to Bambu Lab: {}",req.endpoint())).clicked(){lookup.start(ui.ctx(),req.clone());}
+                                    }else{ui.small("No direct source link or cloud model ID stored.");}
                                     if let Some(raw)=metadata(&p.metadata,"Title").or_else(||metadata(&p.metadata,"ProfileTitle")){
                                         if let Some(search)=makerworld_search_url(raw){ui.hyperlink_to("Search MakerWorld",search).on_hover_text("Opens a title search in your browser. This is not a verified model link.");}
                                     }
                                 });
+                                if let Some(error)=&lookup.error{ui.small(format!("MakerWorld lookup failed: {error}"));}
+                            }
+                            if request.is_some(){
+                                ui.checkbox(auto_lookup,"Resolve MakerWorld links automatically when Project opens")
+                                    .on_hover_text("Optional online lookup. Sends only the model identifier to Bambu Lab; no file upload, login or telemetry. Off by default.");
                             }
                             if let Some(author)=metadata(&p.metadata,"Designer"){ui.label(html_escape::decode_html_entities(author).as_ref());}
                             if !desc.is_empty(){ui.separator();ui.heading("Description");show_description(ui,desc);}

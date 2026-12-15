@@ -1,4 +1,4 @@
-# Native3D Viewer — Phase 2 (v0.4.8 experimental)
+# Native3D Viewer — Phase 2 (v0.4.9 experimental)
 
 Independent native Rust prototype inspired by Online3DViewer, not a literal port or fork. The program uses egui/eframe 0.31.1, wgpu 24 and Assimp through asset-importer 0.8.0. No JavaScript, WebView2, HTTP server or browser. Assimp is C/C++ and built from source with static linking requested.
 
@@ -170,3 +170,11 @@ References for format behavior (no upstream slicer source files included):
 - Generate 3MF corner normals with angle-weighted groups separated at approximately 30-degree changes in source face orientation. Previously, normals from all faces sharing a vertex were averaged before testing the angle, allowing perpendicular walls to tilt planar cap normals. The new groups use fixed reference directions; grouping is a heuristic, not a reconstruction of authored smoothing groups. Smooth low-angle curves retain interpolation; sharp edges and coplanar caps separated from their walls retain their own normals. Degenerate faces retain zero normals.
 - Apply corrected normals before paint subdivision and exact vertex welding, so Lit, Relief, Solid, Normals and PNG captures use the same result. Unlit, original positions and colors are unchanged. Uniform-paint simplification and vertex sharing may produce different imported counts. Extra normal-group storage and processing may change peak RAM, import time and GPU vertex counts; GPU stride, shader and draw pipeline are unchanged. Assimp/STEP normals are untouched.
 - Added regression tests for a painted extruded planar cap and gently curved normals. No new dependencies. Rust compilation, actual Windows window placement, image fidelity on the reported model and performance measurements still require validation.
+
+
+## v0.4.9 — MakerWorld public model ID resolution
+
+- Downloaded MakerWorld 3MF projects can store an opaque `DesignModelId` rather than the public numerical ID. The supplied cup project stores `US3adc3cfb0272d6`; its public ID was supplied as `2543472`. The ID is not derivable from the numeric print-profile or author IDs. Do not guess it from cover filenames or DSM-shaped references. Preserve explicit HTTP(S) source links and explicit public MakerWorld IDs.
+- In Project Overview, **Resolve MakerWorld link** performs an HTTPS GET to Bambu Lab's model-resolution endpoint `/v1/design-service/model/{stored_id}`, using the fixed international or Chinese host. The request sends the stored model identifier, not the 3MF or user credentials. Parse the positive top-level `id` and construct `https://makerworld.com/es/models/{id}` (Chinese projects use the regional site). No title-based guessing. Search remains an explicitly labeled fallback.
+- By default no automatic request is made. The optional checkbox in Project enables resolution when Project is opened, persisted in `settings.toml` as `resolve_makerworld_links`. Network operations run on a worker thread, with timeouts, disabled redirects, bounded response size and visible errors/retry. Successful resolutions are cached in memory for the process; failures are not cached. No file modifications, cloud login, analytics, or remote image loading.
+- Add ureq 2.12.1 with TLS for the optional lookup. Regression tests use the supplied cup metadata and a simulated response containing the user-supplied public ID, plus malformed responses and regional/unsafe identifiers. The actual endpoint response and Rust compilation were not verified in the authoring environment. No renderer, geometry, gallery or capture changes.

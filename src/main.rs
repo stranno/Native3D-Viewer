@@ -52,6 +52,7 @@ struct ViewerSettings {
     optimize_meshes: bool,
     spatial_culling: bool,
     packed_3mf: bool,
+    resolve_makerworld_links: bool,
     relief: ReliefLight,
 }
 
@@ -72,6 +73,7 @@ impl Default for ViewerSettings {
             optimize_meshes: false,
             spatial_culling: false,
             packed_3mf: true,
+            resolve_makerworld_links: false,
             relief: ReliefLight::default(),
         }
     }
@@ -906,7 +908,9 @@ impl eframe::App for Viewer {
                 }
             });
         if let Some(project) = &self.project {
-            self.project_ui.show(ctx, project);
+            let before = self.settings.resolve_makerworld_links;
+            self.project_ui.show(ctx, project, &mut self.settings.resolve_makerworld_links);
+            if before != self.settings.resolve_makerworld_links { self.mark_settings_dirty(); ctx.request_repaint(); }
         }
         self.save_settings_if_needed(ctx);
         if self.spin || self.bench.is_some() {
@@ -970,6 +974,7 @@ spin = false
         let roundtrip: ViewerSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
         assert!(roundtrip.transparent_capture);
         assert!(!settings.dolly_zoom && !roundtrip.dolly_zoom);
+        assert!(!settings.resolve_makerworld_links && !roundtrip.resolve_makerworld_links);
         assert!(!roundtrip.optimize_meshes && !roundtrip.spatial_culling && roundtrip.packed_3mf);
         assert_eq!(roundtrip.relief, ReliefLight::default());
     }
