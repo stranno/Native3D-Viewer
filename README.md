@@ -78,10 +78,52 @@ cargo build --release
 
 GitHub Actions runs tests and builds on pushes to `main` or `master` and uploads `Native3D-Windows-x64`. Download the portable artifact and keep any supplied runtime DLLs next to the executable. The Windows SDK resource compiler embeds the checked-in icons; Python is not required. The optional `tools/generate_icons.py` regenerates icons from the SVG designs using Pillow and CairoSVG.
 
-Synthetic fixtures in `examples/` exercise mesh imports, textures, 3MF painting, galleries and STEP tessellation. Actual Windows shell registration and icons in v0.4.11 remain to be tested on a Windows machine. This project is experimental, not a fidelity-certified renderer.
+Synthetic fixtures in `examples/` exercise mesh imports, textures, 3MF painting, galleries and STEP tessellation. Per-user file registration and extension-specific icons have been tested on Windows 11; if a generic executable association was previously selected, reselect Native3D through Windows default apps to use its file-type ProgID. This project is experimental, not a fidelity-certified renderer.
 
 ## Upstream projects and references
 
 [egui/eframe](https://github.com/emilk/egui) · [wgpu](https://github.com/gfx-rs/wgpu) · [asset-importer](https://github.com/Latias94/asset-importer) · [Assimp](https://github.com/assimp/assimp) · [3MF specification](https://github.com/3MFConsortium/spec_core) · [Bambu Studio](https://github.com/bambulab/BambuStudio) · [step_link](https://docs.rs/step_link/0.6.0/step_link/) · [meshoptimizer](https://github.com/zeux/meshoptimizer)
 
-Review dependency license notices before distributing compiled releases. See [CHANGELOG.md](CHANGELOG.md) for historical implementation details and changes.
+## License and third-party acknowledgements
+
+**Project license:** MIT is the proposed license for Native3D's original source code and project-owned assets. The maintainer must confirm the choice and add the standard MIT license to the root `LICENSE` file before treating the project as MIT-licensed. This README is not itself a license grant. Third-party components retain their own licenses and copyright notices.
+
+### Main dependencies
+
+The following is an overview of upstream licensing, based on the v0.4.11 manifest and the published package/source documentation. Version ranges may resolve to different releases. `OR` denotes a choice of licenses; `AND` denotes cumulative terms.
+
+| Component | Upstream license(s) | Purpose |
+| --- | --- | --- |
+| [egui / eframe](https://docs.rs/crate/eframe/0.31.1) | MIT OR Apache-2.0 (code) | Native UI |
+| [wgpu](https://github.com/gfx-rs/wgpu) | MIT OR Apache-2.0 | GPU rendering |
+| [asset-importer](https://docs.rs/crate/asset-importer/0.8.0) / [asset-importer-sys](https://docs.rs/crate/asset-importer-sys/0.8.0) | MIT OR Apache-2.0 | Rust bindings |
+| [Assimp](https://github.com/assimp/assimp/blob/v6.0.5/LICENSE) | BSD-3-Clause; bundled components have additional notices | Native model import (statically linked) |
+| [step_link](https://docs.rs/crate/step_link/0.6.0) | MIT OR Apache-2.0 | STEP parsing and tessellation |
+| [meshopt](https://docs.rs/crate/meshopt/0.6.2) / [meshoptimizer](https://github.com/zeux/meshoptimizer/blob/master/LICENSE.md) | MIT OR Apache-2.0 (Rust bindings); MIT (native library) | Mesh optimization |
+| [bytemuck](https://docs.rs/crate/bytemuck/1.22.0), [glam](https://docs.rs/crate/glam/0.29.0) | MIT OR Apache-2.0; bytemuck also offers Zlib | Buffer layouts and mathematics |
+| [image](https://github.com/image-rs/image) | MIT OR Apache-2.0 | Image decoding and PNG output |
+| [rfd](https://github.com/PolyMeilex/rfd), [zip](https://docs.rs/crate/zip/2.4.2), [quick-xml](https://docs.rs/crate/quick-xml/0.37.5), [html-escape](https://docs.rs/crate/html-escape/0.2.13) | MIT | File dialogs, archives, XML and HTML entities |
+| [roxmltree](https://docs.rs/crate/roxmltree/0.20.0) | MIT OR Apache-2.0 | Metadata XML |
+| [anyhow](https://docs.rs/anyhow), [serde](https://serde.rs/), [serde_json](https://docs.rs/serde_json), [toml](https://docs.rs/toml) | MIT OR Apache-2.0 | Errors, serialization and configuration |
+| [arboard](https://github.com/1Password/arboard), [ureq](https://docs.rs/crate/ureq/2.12.1) | MIT OR Apache-2.0 | Clipboard and optional HTTPS lookup |
+| [winreg](https://docs.rs/crate/winreg/0.55.0), [winresource](https://docs.rs/crate/winresource/0.1.30) | MIT | Windows registry and build-time resource embedding |
+
+**Embedded fonts:** The enabled `default_fonts` feature brings in [epaint_default_fonts 0.31.1](https://docs.rs/crate/epaint_default_fonts/0.31.1/source/Cargo.toml.orig), which declares `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`. Retain the individual font notices, including the Hack/Bitstream Vera notices, Noto Emoji's SIL Open Font License, the Ubuntu Font Licence and the emoji icon font's license. These fonts are not relicensed by the project's own license.
+
+### Credits and interoperability
+
+- [Online3DViewer](https://github.com/kovacsv/Online3DViewer) by Viktor Kovacs (MIT) inspired the project. Native3D is a native Rust implementation, not a fork or a packaged copy of that web application.
+- [Bambu Studio](https://github.com/bambulab/BambuStudio) and [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) (AGPL-3.0) are references for 3MF project interoperability, painted geometry and layer-color behavior. Neither is declared as a build or runtime dependency. File-format interoperability and optional MakerWorld API requests do not by themselves relicense this viewer. Any copied or adapted implementation code, if identified in a provenance review, must be handled under its applicable upstream terms before adopting MIT for the whole project-owned source.
+- Bambu Lab, Bambu Studio, OrcaSlicer, MakerWorld and other product names identify compatible formats or services; no affiliation or endorsement is implied. Imported models, project photos and other user content retain their respective rights and licenses.
+
+### Redistribution checklist
+
+This table is an attribution overview, **not** a complete third-party license bundle or a certification of the Windows executable. Before distributing public binary releases:
+
+1. Confirm the project's source and asset provenance, add the chosen root `LICENSE`, and set the matching `license` field in `Cargo.toml` (e.g. `MIT`).
+2. Retain the exact `Cargo.lock` from the release build and review its resolved dependency graph for the Windows x64 target and enabled features. A lockfile was not available in the reviewed source snapshot.
+3. Generate and ship a complete `THIRD_PARTY_LICENSES` report containing applicable license texts, copyright and NOTICE material, not just license identifiers or upstream links. [cargo-about](https://github.com/EmbarkStudios/cargo-about) can help with Rust dependencies. Review additional terms of the resolved TLS/crypto stack, codecs, native components and any distributed runtime DLLs separately.
+4. Include the notices for statically linked Assimp and meshoptimizer (and their compiled third-party code), the embedded fonts and any other bundled assets; verify that the notice report covers them even when a Cargo crate's metadata does not. Check any source-availability obligations of the resolved dependencies.
+5. Update the release workflow to package the project's license and the complete third-party notices alongside the executable, README and CHANGELOG. The current workflow does not yet do this.
+
+See [CHANGELOG.md](CHANGELOG.md) for historical implementation details and changes.
