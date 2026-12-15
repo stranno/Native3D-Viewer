@@ -7,6 +7,10 @@ mod step;
 mod three_mf;
 mod project_ui;
 mod project_content;
+mod file_types;
+#[cfg(windows)]
+mod windows_integration;
+use file_types::EXTENSIONS;
 
 use eframe::egui;
 use gpu::{Camera, Gpu, ReliefLight};
@@ -154,11 +158,9 @@ struct Viewer {
     metric_model: bool,
     fit_pending: bool,
     optimized_mesh_count: usize,
+    #[cfg(windows)]
+    windows_ui: windows_integration::IntegrationUi,
 }
-const EXTENSIONS: &[&str] = &[
-    "obj", "stl", "gltf", "glb", "fbx", "3ds", "dae", "ply", "off", "3mf", "step", "stp", "x",
-    "lwo", "md2", "md3", "md5mesh", "smd", "ase", "ac", "blend", "bvh", "ms3d",
-];
 impl Viewer {
     fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>, settings: ViewerSettings) -> Self {
         let rs = cc
@@ -209,6 +211,8 @@ impl Viewer {
             metric_model: false,
             fit_pending: false,
             optimized_mesh_count: 0,
+            #[cfg(windows)]
+            windows_ui: Default::default(),
         };
         v.gpu.spatial_culling=v.settings.spatial_culling;
         v.gpu.relief=v.settings.relief;
@@ -514,6 +518,10 @@ impl eframe::App for Viewer {
                         {
                             self.open(p, ctx);
                         }
+                    }
+                    #[cfg(windows)]
+                    if ui.button("Windows integration...").clicked() {
+                        self.windows_ui.open();
                     }
                     if ui.button("<").on_hover_text("Previous file (Left)").clicked() {
                         self.adjacent(-1, ctx);
@@ -938,6 +946,8 @@ impl eframe::App for Viewer {
             self.project_ui.show(ctx, project, &mut self.settings.resolve_makerworld_links);
             if before != self.settings.resolve_makerworld_links { self.mark_settings_dirty(); ctx.request_repaint(); }
         }
+        #[cfg(windows)]
+        self.windows_ui.show(ctx);
         self.save_settings_if_needed(ctx);
         if self.spin || self.bench.is_some() {
             ctx.request_repaint();
@@ -947,6 +957,13 @@ impl eframe::App for Viewer {
         }
     }
 }
+fn app_icon() -> egui::IconData {
+    let image = image::load_from_memory_with_format(include_bytes!("../assets/icons/app.png"), image::ImageFormat::Png)
+        .expect("valid embedded app icon").to_rgba8();
+    let (width, height) = image.dimensions();
+    egui::IconData { rgba: image.into_raw(), width, height }
+}
+
 fn main() -> eframe::Result<()> {
     let initial = std::env::args_os().nth(1).map(PathBuf::from);
     let settings = load_settings();
@@ -955,6 +972,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             // Let the OS choose the maximized work area (including DPI and
             // taskbar); do not combine this with the previous client size.
+            .with_icon(app_icon())
             .with_maximized(true)
             .with_min_inner_size([700., 420.]),
         persist_window: false,
@@ -972,6 +990,15 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn embedded_window_icon_has_transparency() {
+        let icon = app_icon();
+        assert_eq!((icon.width, icon.height), (128, 128));
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 0));
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 255));
+    }
 
     #[test]
     fn unsafe_alpha_multiplier_is_migrated() {

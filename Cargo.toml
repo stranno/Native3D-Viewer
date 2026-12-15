@@ -1,6 +1,6 @@
 [package]
 name = "native3d-viewer"
-version = "0.4.10"
+version = "0.4.11"
 edition = "2021"
 
 [dependencies]
@@ -22,6 +22,12 @@ html-escape = "=0.2.13"
 quick-xml = "=0.37.5"
 arboard = { version = "3", features = ["image-data"] }
 ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "=0.55.0"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "=0.1.30"
 
 [profile.release]
 lto = "thin"
